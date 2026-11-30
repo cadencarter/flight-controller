@@ -7,7 +7,11 @@
 // mon_struts means "Monitor Structs"
 
 #ifndef SYSMON_MAX_TASKS
-#define SYSMON_MAX_TASKS 40     // size of the per-task table
+#define SYSMON_MAX_TASKS 28     // size of the per-task table. This firmware runs ~16 tasks
+                                // (4 of ours + IDLE x2, ipc x2, esp_timer, Tmr Svc, loopTask,
+                                // wifi, tiT, sys_evt, async_tcp...). If ever exceeded, the
+                                // snapshot sets `overflow` and skips the task table: monitoring
+                                // only, nothing else is affected. Was 40 (~1.7 KB more RAM).
 #endif
 #define SYSMON_MAX_CORES 2      // ESP32-S3 is dual core
 #define SYSMON_NAME_LEN  16     // matches configMAX_TASK_NAME_LEN

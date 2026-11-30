@@ -200,7 +200,7 @@ AsyncEventSource events("/events");
 void handleRoot(AsyncWebServerRequest *request) { request->send_P(200, "text/html", PAGE); }
 
 // ---- Defined in flight_controller_threaded.ino ----
-#define FLIGHT_MSG_LEN 128   // must equal LOG_MSG_LEN (checked by static_assert there)
+#define FLIGHT_MSG_LEN 96    // must equal LOG_MSG_LEN (checked by static_assert there)
 static int getFlightData(char out[][FLIGHT_MSG_LEN], int max);
 extern volatile bool armed;
 bool requestArm();
@@ -394,7 +394,9 @@ void webApplication(void *pvParameters)
 
 #if USE_ACCESS_POINT
   WiFi.softAPConfig(AP_IP, AP_GATEWAY, AP_SUBNET);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  // At most 2 devices on the AP (e.g. phone + laptop). Each connected station and each
+  // open event stream costs heap; the default allows 4.
+  WiFi.softAP(AP_SSID, AP_PASS, 1 /*channel*/, 0 /*not hidden*/, 2 /*max stations*/);
   Serial.print("Connect to Wi-Fi '");
   Serial.print(AP_SSID);
   Serial.println("', then open:");

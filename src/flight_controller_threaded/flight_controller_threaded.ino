@@ -72,7 +72,7 @@ sh2_SensorValue_t sensorValue;
 // ---------------- Timing ----------------
 // 5 ms = 200 Hz, matching the IMU report rate. (Was 10 ms = 100 Hz despite the comment.)
 const TickType_t periodTicks = pdMS_TO_TICKS(5);
-#define DEBUG_PRINT_EVERY   10        // loops between debug prints (10 -> 20 Hz)
+#define DEBUG_PRINT_EVERY   20        // loops between telemetry messages (20 -> 10 Hz)
 // ---------------- Timing ----------------
 
 // ---------------- Motor output ----------------
@@ -148,8 +148,12 @@ TaskHandle_t MonitoringThread =   NULL;
 
 // ---------------- loggin stuff ----------------
 // --- Print
-constexpr size_t LOG_MSG_LEN   = 128;  // max chars per message
-constexpr size_t LOG_QUEUE_LEN = 64;   // messages buffered (~8 KB total)
+// Sized from real usage: the longest message is ~80 chars, and each queue is drained
+// every 10-20 ms while at most ~10 messages/s go in. Was 64 x 128 B per queue
+// (16 KB of heap for the pair); now 16 x 96 B (3 KB). Longer messages are
+// truncated by vsnprintf, never overrun.
+constexpr size_t LOG_MSG_LEN   = 96;   // max chars per message
+constexpr size_t LOG_QUEUE_LEN = 16;   // messages buffered per queue
 constexpr size_t CMD_LINE_LEN  = 64;
 static_assert(LOG_MSG_LEN == FLIGHT_MSG_LEN, "webapp.h FLIGHT_MSG_LEN must match LOG_MSG_LEN");
 
@@ -599,11 +603,12 @@ void flightController(void *pvParameters) {
     if (++counter >= DEBUG_PRINT_EVERY) {
       counter = 0;
       // Format expected by the web UI: "Orientation: heading,roll,pitch" and
-      // "Motors: FL,FR,RL,RR" in microseconds. (Previously pitch and roll were
-      // sent swapped and motors were sent as raw duty counts.)
-      logf("Orientation: %.2f, %.2f, %.2f", currentYaw, currentRoll, currentPitch);
-      logf("Motors: %.0f, %.0f, %.0f, %.0f", COUNTS_TO_US(m.FL), COUNTS_TO_US(m.FR),
-           COUNTS_TO_US(m.RL), COUNTS_TO_US(m.RR));
+      // "Motors: FL,FR,RL,RR" in microseconds. Sent as ONE two-line message (the page
+      // splits on newlines): every web event is a heap allocation per client, so this
+      // halves the allocations vs. two messages.
+      logf("Orientation: %.1f, %.2f, %.2f\nMotors: %.0f, %.0f, %.0f, %.0f",
+           currentYaw, currentRoll, currentPitch,
+           COUNTS_TO_US(m.FL), COUNTS_TO_US(m.FR), COUNTS_TO_US(m.RL), COUNTS_TO_US(m.RR));
     }
   #endif
   }
