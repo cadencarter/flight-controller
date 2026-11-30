@@ -6,6 +6,10 @@
 
 #include "mon_struts.h"
 #include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+extern TaskHandle_t FlightThread, CLIThread, WEBThread, MonitoringThread;
 
 constexpr int MAX_ARGS = 8;
 
@@ -31,6 +35,14 @@ static void cmdStatus(int, char **) {
                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   Serial.printf("temp: %d C\n", getTemp());
+  // Lowest free stack each task has ever had, in bytes. Use these to trim the stack
+  // sizes in setup(): keep at least ~1 KB of headroom above the lowest value seen
+  // after exercising everything (arm, web page open, every command).
+  Serial.printf("stack free (min) - flight: %u  cli: %u  web: %u  monitor: %u bytes\n",
+                FlightThread     ? (unsigned)uxTaskGetStackHighWaterMark(FlightThread)     : 0,
+                CLIThread        ? (unsigned)uxTaskGetStackHighWaterMark(CLIThread)        : 0,
+                WEBThread        ? (unsigned)uxTaskGetStackHighWaterMark(WEBThread)        : 0,
+                MonitoringThread ? (unsigned)uxTaskGetStackHighWaterMark(MonitoringThread) : 0);
 }
 
 extern volatile bool armed;
