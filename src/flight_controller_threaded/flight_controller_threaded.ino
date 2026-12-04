@@ -83,9 +83,13 @@ struct MotorOutputs {
 // ---------------- PID gains ----------------
 // Output units are PWM counts (1 count ~ 0.98 us at 250 Hz / 12 bit).
 // kp: counts per degree of error, kd: counts per deg/s, ki: counts per deg*s.
-fm::PIDGains rollGains  = {1.6f, 1.0f, 0.35f};
-fm::PIDGains pitchGains = {1.6f, 1.0f, 0.35f};
-fm::PIDGains yawGains   = {0.6f, 0.0f, 0.0f};
+// dLpfHz: D-term gyro low-pass, 0 = off. Tune all of these live with the `pid` command.
+fm::PIDGains rollGains  = {1.6f, 1.0f, 0.35f, 0.0f};
+fm::PIDGains pitchGains = {1.6f, 1.0f, 0.35f, 0.0f};
+// Yaw: rate damping only (kd on yaw rate, no heading hold). It resists spinning up
+// from motor torque mismatch. The old {kp 0.6, kd 0} was heading-hold with no damping,
+// which oscillates. Only active with ENABLE_YAW_CORRECTION 1 - check FL_PROP_CW first.
+fm::PIDGains yawGains   = {0.0f, 0.0f, 0.5f, 0.0f};
 // Board-mount misalignment, degrees. Use the `level` command with the frame sitting
 // level to measure these, then paste the printed values here.
 #define ROLL_TRIM     0.0f
@@ -95,10 +99,10 @@ fm::PIDGains yawGains   = {0.6f, 0.0f, 0.0f};
 // IMPORTANT: yaw gets a much smaller output ceiling than roll/pitch.
 // Yaw is a rotational nudge; roll/pitch are what actually keep you level
 // and need the majority of the available PWM headroom.
-//                       integral, |I| limit, |out| limit   (PWM counts)
-fm::PIDState rollState  = {0, 60, 250};
-fm::PIDState pitchState = {0, 60, 250};
-fm::PIDState yawState   = {0, 50, 120};
+//                       integral, |I| limit, |out| limit (PWM counts), I zone (deg)
+fm::PIDState rollState  = {0, 60, 250, 10};
+fm::PIDState pitchState = {0, 60, 250, 10};
+fm::PIDState yawState   = {0, 50, 120, 0};
 
 // ---------------- Orientation state (body frame, written by flight task only) ----------------
 volatile float currentRoll = 0, currentPitch = 0, currentYaw = 0;
@@ -142,7 +146,6 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 TaskHandle_t FlightThread =       NULL;
 TaskHandle_t CLIThread =          NULL;
 TaskHandle_t WEBThread =          NULL;
-TaskHandle_t MonitoringThread =   NULL;
 
 
 
@@ -305,7 +308,15 @@ bool readIMU() {
 
 static void resetControllers() {
   rollState.integral = pitchState.integral = yawState.integral = 0;
+  rollState.dRate = pitchState.dRate = yawState.dRate = 0;
   yawHold = currentYaw;
+}
+
+// GPIOs the flight hardware owns. The web/attachment code never touches these.
+bool pinReserved(uint8_t pin) {
+  const int used[] = {FL_M, FR_M, RL_M, RR_M, GYRO_SDA, GYRO_SCL, BNO08X_RESET, BUZZER};
+  for (int p : used) if (p >= 0 && p == pin) return true;
+  return false;
 }
 
 // ---------------- Arming (shared with web) ----------------
@@ -395,6 +406,45 @@ static void cmdLevel(int, char **) {
 }
 // The sensor is enabled once in setup(). Enabling/disabling it on every read raced
 // between the web task and the CLI task (one could disable it mid-read of the other).
+// Live gain tuning (serial). Values are not saved: paste the printed line into the code.
+//   pid                         show all gains
+//   pid rp|roll|pitch|yaw kp|ki|kd <value>     (rp = roll and pitch together)
+//   pid dlpf <Hz>               D-term low-pass for roll and pitch (0 = off)
+static void printGains() {
+  auto pr = [](const char *n, const fm::PIDGains &g) {
+    Serial.printf("  %-5s kp %.3f  ki %.3f  kd %.3f  dlpf %.0f Hz\n", n, g.kp, g.ki, g.kd, g.dLpfHz);
+  };
+  pr("roll", rollGains); pr("pitch", pitchGains); pr("yaw", yawGains);
+  Serial.printf("  yaw correction is %s (ENABLE_YAW_CORRECTION)\n", ENABLE_YAW_CORRECTION ? "ON" : "OFF");
+}
+static void cmdPid(int argc, char **argv) {
+  if (argc == 1) { printGains(); return; }
+  char *end;
+  if (argc == 3 && strcasecmp(argv[1], "dlpf") == 0) {
+    float hz = strtof(argv[2], &end);
+    if (*end || hz < 0 || hz > 200) { Serial.println("dlpf must be 0..200 Hz"); return; }
+    rollGains.dLpfHz = pitchGains.dLpfHz = hz;
+    printGains(); return;
+  }
+  if (argc != 4) { Serial.println("usage: pid [rp|roll|pitch|yaw kp|ki|kd <value>] | pid dlpf <Hz>"); return; }
+  float v = strtof(argv[3], &end);
+  if (*end || v < 0 || v > 20) { Serial.println("value must be a number 0..20"); return; }
+  fm::PIDGains *targets[2] = {nullptr, nullptr};
+  if      (strcasecmp(argv[1], "rp") == 0)    { targets[0] = &rollGains; targets[1] = &pitchGains; }
+  else if (strcasecmp(argv[1], "roll") == 0)  targets[0] = &rollGains;
+  else if (strcasecmp(argv[1], "pitch") == 0) targets[0] = &pitchGains;
+  else if (strcasecmp(argv[1], "yaw") == 0)   targets[0] = &yawGains;
+  else { Serial.printf("unknown axis '%s'\n", argv[1]); return; }
+  for (auto *g : targets) {
+    if (!g) continue;
+    if      (strcasecmp(argv[2], "kp") == 0) g->kp = v;
+    else if (strcasecmp(argv[2], "ki") == 0) g->ki = v;
+    else if (strcasecmp(argv[2], "kd") == 0) g->kd = v;
+    else { Serial.printf("unknown term '%s'\n", argv[2]); return; }
+  }
+  if (armed) Serial.println("(applied in flight)");
+  printGains();
+}
 static int getTemp() {
   float tsens_out = 0;
   if (!temp_handle || temperature_sensor_get_celsius(temp_handle, &tsens_out) != ESP_OK) return 0;
@@ -630,6 +680,9 @@ void setup() {
   else temp_handle = NULL;
 
   // Notify user drone is ready:
+  // NOTE: BUZZER (notes.h) is GPIO 15, which is also the IMU's SDA on this PCB. The tune
+  // must stay BEFORE the flight task starts I2C (it does: tasks are created below).
+  // Playing tone() after that would take the SDA pin away from the IMU.
   setupTune();
 
   // Create the queues before any task that uses them.
@@ -658,15 +711,7 @@ void setup() {
     );
   #endif
 
-  // Thread Monitoring Thread
-  xTaskCreate(
-    monitor_task,                 // task function
-    "MonitoringTask",             // name
-    4096,                         // stack size (bytes) — increase if stack overflow occurs
-    NULL,                         // parameter
-    1,                            // priority (higher = more urgent; was 1)
-    &MonitoringThread             // handle
-  );
+  // (No separate monitoring task: the web task samples CPU/heap itself.)
 
   // Flight Thread
   xTaskCreatePinnedToCore(

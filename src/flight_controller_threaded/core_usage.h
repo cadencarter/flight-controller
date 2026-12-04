@@ -30,7 +30,6 @@ static struct {
 } s_prev[SYSMON_MAX_TASKS];
 static int               s_prev_n = 0;
 static int64_t           s_t_prev = 0;
-static sysmon_snapshot_t s_work;            // being built
 
 // ---- Published snapshot: guarded by s_mutex ----
 static sysmon_snapshot_t s_snap;
@@ -102,7 +101,7 @@ static void fill_tasks(UBaseType_t n, int64_t elapsed)
             idle_delta[c] += s_delta[i];
         }
 
-        sysmon_task_info_t *t = &s_work.tasks[i];
+        sysmon_task_info_t *t = &s_snap.tasks[i];
         strncpy(t->name, s_status[i].pcTaskName, SYSMON_NAME_LEN - 1);
         t->name[SYSMON_NAME_LEN - 1] = '\0';
         t->state      = (uint8_t)s_status[i].eCurrentState;
@@ -111,16 +110,16 @@ static void fill_tasks(UBaseType_t n, int64_t elapsed)
         t->stack_free = (uint32_t)s_status[i].usStackHighWaterMark;
         t->cpu_x10    = (uint16_t)clamp_x10((int)(((int64_t)s_delta[i] * 1000) / elapsed));
     }
-    s_work.task_count = (uint8_t)n;
+    s_snap.task_count = (uint8_t)n;
 
     // Per-core and total load from idle time.
     uint32_t idle_sum = 0;
     for (int c = 0; c < NUM_CORES; c++) {
-        s_work.core_load_x10[c] =
+        s_snap.core_load_x10[c] =
             (uint16_t)clamp_x10(1000 - (int)(((int64_t)idle_delta[c] * 1000) / elapsed));
         idle_sum += idle_delta[c];
     }
-    s_work.total_load_x10 =
+    s_snap.total_load_x10 =
         (uint16_t)clamp_x10(1000 - (int)(((int64_t)idle_sum * 1000) / (elapsed * NUM_CORES)));
 }
 
@@ -135,44 +134,51 @@ static void sample(void)
         elapsed = 1;
     }
 
-    memset(&s_work, 0, sizeof(s_work));
-    s_work.timestamp_us = now;
-    s_work.interval_us  = (uint32_t)elapsed;
-    s_work.core_count   = NUM_CORES;
-    fill_heap(&s_work.internal_heap, MALLOC_CAP_INTERNAL);
-    fill_heap(&s_work.psram_heap,    MALLOC_CAP_SPIRAM);
+    // Built in place: sampling and reading both happen in the web task now, so the
+    // separate "being built" copy (and its ~0.9 KB) is no longer needed. The lock is
+    // still taken so system_monitor_get() stays safe from any other task.
+    if (xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return;
+    memset(&s_snap, 0, sizeof(s_snap));
+    s_snap.timestamp_us = now;
+    s_snap.interval_us  = (uint32_t)elapsed;
+    s_snap.core_count   = NUM_CORES;
+    fill_heap(&s_snap.internal_heap, MALLOC_CAP_INTERNAL);
+    fill_heap(&s_snap.psram_heap,    MALLOC_CAP_SPIRAM);
 
     if (n == 0) {
-        s_work.overflow = true;      // more tasks than SYSMON_MAX_TASKS
+        s_snap.overflow = true;      // more tasks than SYSMON_MAX_TASKS
         s_prev_n = 0;
         s_t_prev = now;
     } else {
         fill_tasks(n, elapsed);
         save_baseline(n, now);
     }
-
-    // Publish: the copy is the only thing done while holding the lock.
-    if (xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
-        memcpy(&s_snap, &s_work, sizeof(s_snap));
-        s_have_snap = true;
-        xSemaphoreGive(s_mutex);
-    }
+    s_have_snap = true;
+    xSemaphoreGive(s_mutex);
 }
 
-static void monitor_task(void *pvParameters)
+// The monitor used to run as its own FreeRTOS task (4 KB stack + TCB) just to call
+// sample() every 5 s. Its only consumer is the web task, so the web task drives it:
+// system_monitor_begin() once, then system_monitor_poll() from its loop.
+static int64_t s_last_sample_us = 0;
+
+void system_monitor_begin(void)
 {
-    const TickType_t period = pdMS_TO_TICKS(REFRESH_MS);
-
+    if (s_mutex) return;
     s_mutex = xSemaphoreCreateMutex();
-
     // Baseline so the first snapshot covers a real interval.
     UBaseType_t n = uxTaskGetSystemState(s_status, SYSMON_MAX_TASKS, NULL);
-    save_baseline(n, esp_timer_get_time());
+    s_last_sample_us = esp_timer_get_time();
+    save_baseline(n, s_last_sample_us);
+}
 
-    while (1) {
-        vTaskDelay(period);
-        sample();
-    }
+void system_monitor_poll(void)
+{
+    if (!s_mutex) return;
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_sample_us < (int64_t)REFRESH_MS * 1000) return;
+    s_last_sample_us = now;
+    sample();
 }
 
 bool system_monitor_get(sysmon_snapshot_t *out)

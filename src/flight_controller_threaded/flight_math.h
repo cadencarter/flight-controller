@@ -35,25 +35,45 @@ inline void quatToEuler(float qr, float qi, float qj, float qk,
 }
 
 // ---------------- PID ----------------
-struct PIDGains { float kp, ki, kd; };
+// dLpfHz: low-pass cutoff for the measured rate used by the D term (0 = off). Motor/prop
+// vibration shows up as gyro noise, and the D term turns that straight into motor
+// twitching; a 30-60 Hz cutoff usually removes it without adding much lag.
+struct PIDGains { float kp, ki, kd, dLpfHz; };
 
 struct PIDState {
   float integral;   // accumulated error, deg*s
   float iLimit;     // max |I term|, in output units (PWM counts)
   float outLimit;   // max |output|, in output units (PWM counts)
+  float iZone;      // only integrate while |error| < iZone degrees (0 = always)
+  float dRate;      // filtered rate for the D term (internal)
 };
 
 // Angle-mode PID with derivative on the measured rate (no derivative kick).
-// `integrate` should be false on the ground / while disarmed (anti-windup).
+// `integrate` should be false on the ground / while disarmed.
+// Anti-windup, two parts:
+//  - integration zone: the I term is for small steady offsets (CG, mounting), so it only
+//    integrates while |error| < iZone. Before, it piled up during every large recovery
+//    (a gust, a hard tilt) and then overshot past level.
+//  - saturation: it never grows in a direction that pushes an output already at its
+//    limit further into the limit.
 inline float pidUpdate(float error, float measuredRate, float dt, bool integrate,
                        const PIDGains &g, PIDState &s) {
-  if (integrate && g.ki > 0.0f) {
-    s.integral += error * dt;
-    float iMax = s.iLimit / g.ki;
-    s.integral = clampf(s.integral, -iMax, iMax);
+  if (g.dLpfHz > 0.0f) {
+    float rc = 1.0f / (6.2831853f * g.dLpfHz);
+    s.dRate += (measuredRate - s.dRate) * (dt / (rc + dt));
+  } else {
+    s.dRate = measuredRate;
   }
-  float out = g.kp * error + g.ki * s.integral - g.kd * measuredRate;
-  return clampf(out, -s.outLimit, s.outLimit);
+  float pd = g.kp * error - g.kd * s.dRate;
+  if (integrate && g.ki > 0.0f && (s.iZone <= 0.0f || fabsf(error) < s.iZone)) {
+    float iMax = s.iLimit / g.ki;
+    float next = clampf(s.integral + error * dt, -iMax, iMax);
+    float outNext = pd + g.ki * next;
+    bool saturated = fabsf(outNext) > s.outLimit;
+    bool unwinding = (error > 0.0f) != (outNext > 0.0f);
+    if (!saturated || unwinding) s.integral = next;
+  }
+  return clampf(pd + g.ki * s.integral, -s.outLimit, s.outLimit);
 }
 
 // ---------------- Quad-X mixer ----------------

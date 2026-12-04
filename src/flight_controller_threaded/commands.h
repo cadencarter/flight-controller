@@ -9,7 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-extern TaskHandle_t FlightThread, CLIThread, WEBThread, MonitoringThread;
+extern TaskHandle_t FlightThread, CLIThread, WEBThread;
 
 constexpr int MAX_ARGS = 8;
 
@@ -20,6 +20,7 @@ static void cmdDebug(int argc, char **argv);
 static void cmdImu(int argc, char **argv);
 static void cmdMotor(int argc, char **argv);
 static void cmdLevel(int argc, char **argv);
+static void cmdPid(int argc, char **argv);
 static int getTemp();
 // ----------------------------- //
 
@@ -38,11 +39,10 @@ static void cmdStatus(int, char **) {
   // Lowest free stack each task has ever had, in bytes. Use these to trim the stack
   // sizes in setup(): keep at least ~1 KB of headroom above the lowest value seen
   // after exercising everything (arm, web page open, every command).
-  Serial.printf("stack free (min) - flight: %u  cli: %u  web: %u  monitor: %u bytes\n",
+  Serial.printf("stack free (min) - flight: %u  cli: %u  web: %u bytes\n",
                 FlightThread     ? (unsigned)uxTaskGetStackHighWaterMark(FlightThread)     : 0,
                 CLIThread        ? (unsigned)uxTaskGetStackHighWaterMark(CLIThread)        : 0,
-                WEBThread        ? (unsigned)uxTaskGetStackHighWaterMark(WEBThread)        : 0,
-                MonitoringThread ? (unsigned)uxTaskGetStackHighWaterMark(MonitoringThread) : 0);
+                WEBThread        ? (unsigned)uxTaskGetStackHighWaterMark(WEBThread)        : 0);
 }
 
 extern volatile bool armed;
@@ -77,6 +77,7 @@ static const Command commands[] = {
   {"imu",       "",               "show attitude + mixer (bench check)", cmdImu},
   {"motor",     "[fl/fr/rl/rr]",  "spin one motor (PROPS OFF)", cmdMotor},
   {"level",     "",               "capture level trim",        cmdLevel},
+  {"pid",       "[axis term val]", "show / live-tune PID gains", cmdPid},
 };
 
 static void cmdHelp(int, char **) {

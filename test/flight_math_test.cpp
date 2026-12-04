@@ -6,6 +6,7 @@
 //    run with the ORIGINAL mixer and the fixed one. Airframe numbers are guesses, so
 //    this only shows qualitative behaviour (does each axis get corrected at all).
 #include <cstdio>
+#include <cstdint>
 #include <cmath>
 #include <deque>
 #include "flight_math.h"
@@ -60,6 +61,20 @@ static void unitTests() {
   fm::PIDState s2 = {0, 60, 250};
   fm::pidUpdate(10, 0, 0.005f, false, g, s2);
   CHECK(s2.integral == 0, "integrated while integrate=false");
+  // saturation guard: kp alone pins the output at +250; the integral must not grow
+  fm::PIDGains hot = {50, 0.5f, 0};
+  fm::PIDState s3 = {0, 60, 250};
+  for (int i = 0; i < 1000; i++) fm::pidUpdate(10, 0, 0.005f, true, hot, s3);
+  CHECK(s3.integral == 0, "integrated into saturation (%.2f)", s3.integral);
+  // ...but it may unwind (error opposite to the saturated output)
+  s3.integral = 20; fm::pidUpdate(-1, -400, 0.005f, true, hot, s3);   // D pins output high, error negative
+  CHECK(s3.integral < 20, "could not unwind while saturated");
+  // integration zone: no integration while |error| >= iZone
+  fm::PIDState s4 = {0, 60, 250, 10};
+  for (int i = 0; i < 200; i++) fm::pidUpdate(30, 0, 0.005f, true, g, s4);
+  CHECK(s4.integral == 0, "integrated outside the I zone");
+  for (int i = 0; i < 200; i++) fm::pidUpdate(5, 0, 0.005f, true, g, s4);
+  CHECK(s4.integral > 0, "did not integrate inside the I zone");
 }
 
 // ---------------- closed-loop sim ----------------
@@ -133,8 +148,93 @@ static void runSim(bool fixedMixer) {
   }
 }
 
+// ---------------- robustness scenarios ----------------
+// The previous pidUpdate (no anti-windup, no D filter), for comparison.
+static float oldPidUpdate(float error, float rate, float dt, const fm::PIDGains &g, fm::PIDState &s) {
+  if (g.ki > 0.0f) {
+    s.integral += error * dt;
+    float iMax = s.iLimit / g.ki;
+    s.integral = fm::clampf(s.integral, -iMax, iMax);
+  }
+  return fm::clampf(g.kp * error + g.ki * s.integral - g.kd * rate, -s.outLimit, s.outLimit);
+}
+
+struct Opts {
+  float tilt0 = 0;          // deg, initial roll
+  float gyroNoise = 0;      // deg/s RMS added to the measured rates
+  float yawDist = 0;        // N*m constant yaw torque (motor/prop mismatch)
+  bool oldPid = false;
+  float dLpfHz = 0;
+  float yawKd = 0;          // 0 = yaw correction off
+  float secs = 4;
+};
+struct Result { float overshoot, finalRoll, jitter, yawRate; bool tipped; };
+
+static Result flight(const Opts &o) {
+  const float R2D = 57.2957795f, dt = 0.005f;
+  Sim sim;
+  sim.ang[0] = o.tilt0 / R2D;
+  fm::PIDGains g = {1.6f, 1.0f, 0.35f, o.dLpfHz}, gy = {0, 0, o.yawKd, 0};
+  fm::PIDState sR = {0, 60, 250, o.oldPid ? 0.0f : 10.0f}, sP = sR, sY = {0, 50, 120, 0};
+  uint32_t seed = 12345;
+  auto gauss = [&]() {   // Box-Muller on a small LCG: deterministic noise
+    auto u = [&]() { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) + 0.5f) / 16777216.0f; };
+    return sqrtf(-2.0f * logf(u())) * cosf(6.2831853f * u());
+  };
+  Result r = {0, 0, 0, 0, false};
+  double sumSq = 0; float prevCmd = NAN; int n = 0;
+  for (int k = 0; k < (int)(o.secs / dt); k++) {
+    float roll = sim.ang[0] * R2D, pitch = sim.ang[1] * R2D;
+    float rr = sim.rate[0] * R2D + o.gyroNoise * gauss(), pr = sim.rate[1] * R2D + o.gyroNoise * gauss();
+    float yr = sim.rate[2] * R2D + o.gyroNoise * gauss();
+    float ro = o.oldPid ? oldPidUpdate(-roll, rr, dt, g, sR) : fm::pidUpdate(-roll, rr, dt, true, g, sR);
+    float po = o.oldPid ? oldPidUpdate(-pitch, pr, dt, g, sP) : fm::pidUpdate(-pitch, pr, dt, true, g, sP);
+    float yo = o.yawKd > 0 ? fm::pidUpdate(0, yr, dt, false, gy, sY) : 0;
+    fm::Mix m = fm::mixQuadX(1475, ro, po, yo, true, 1178, 2512);
+    int cmd[4]; for (int i = 0; i < 4; i++) cmd[i] = (int)m.m[i];
+    if (!std::isnan(prevCmd)) { sumSq += (cmd[0] - prevCmd) * (cmd[0] - prevCmd); n++; }
+    prevCmd = cmd[0];
+    sim.step(cmd, dt);
+    sim.rate[2] += o.yawDist / sim.Iz * dt;
+    if (o.tilt0 > 0) r.overshoot = fmaxf(r.overshoot, -sim.ang[0] * R2D);   // past level, other side
+    if (fabsf(sim.ang[0]) > 1.2f || fabsf(sim.ang[1]) > 1.2f) { r.tipped = true; break; }
+  }
+  r.finalRoll = sim.ang[0] * R2D;
+  r.jitter = n ? sqrtf(sumSq / n) : 0;   // RMS step-to-step change of one motor command
+  r.yawRate = sim.rate[2] * R2D;
+  return r;
+}
+
+static void robustness() {
+  printf("\nRobustness scenarios (same airframe model):\n");
+  // 1) Big upset that saturates the controller: windup -> overshoot past level.
+  Opts a; a.tilt0 = 45; a.oldPid = true;  Result oldR = flight(a);
+  a.oldPid = false;                        Result newR = flight(a);
+  printf("  45 deg upset    overshoot past level: old %.2f deg, new %.2f deg; final roll new %.2f\n",
+         oldR.overshoot, newR.overshoot, newR.finalRoll);
+  CHECK(!newR.tipped && fabsf(newR.finalRoll) < 1.0f, "45 deg upset did not settle (%.2f)", newR.finalRoll);
+  CHECK(newR.overshoot < oldR.overshoot * 0.5f, "anti-windup did not reduce overshoot");
+
+  // 2) Gyro noise from vibration: D term turns it into motor twitching.
+  Opts b; b.gyroNoise = 30; b.tilt0 = 5;
+  Result raw = flight(b); b.dLpfHz = 40; Result filt = flight(b);
+  printf("  30 deg/s gyro noise  motor jitter RMS: no filter %.1f counts, 40 Hz D filter %.1f counts; final roll %.2f / %.2f\n",
+         raw.jitter, filt.jitter, raw.finalRoll, filt.finalRoll);
+  CHECK(!filt.tipped && fabsf(filt.finalRoll) < 1.5f, "D filter run did not settle (%.2f)", filt.finalRoll);
+  CHECK(filt.jitter < raw.jitter * 0.7f, "D filter did not reduce jitter enough");
+
+  // 3) Motor/prop torque mismatch: with no yaw control the drone keeps spinning up.
+  Opts c; c.yawDist = 0.004f; c.secs = 6;
+  Result spin = flight(c); c.yawKd = 0.5f; Result damped = flight(c);
+  printf("  yaw torque mismatch  yaw rate after 6 s: no yaw control %.0f deg/s, yaw damping kd 0.5 %.0f deg/s\n",
+         spin.yawRate, damped.yawRate);
+  CHECK(fabsf(damped.yawRate) < fabsf(spin.yawRate) * 0.2f, "yaw damping did not hold the spin down");
+  CHECK(!damped.tipped && fabsf(damped.finalRoll) < 1.0f, "yaw damping upset roll (%.2f)", damped.finalRoll);
+}
+
 int main() {
   unitTests();
+  robustness();
   printf("Closed-loop sim, 3 s, start at roll +10 / pitch -10 deg, CG offset disturbance:\n");
   runSim(false);
   runSim(true);
