@@ -126,11 +126,16 @@ static void markHealth(HealthModule m, AsyncWebServerRequest *request) {
   modHealth[m].everSeen = true;
 }
 
-// Combine sense-pin readings (light) with health pings (env / Grove / Portenta)
+// Defined in the .ino: true if the IMU, motors or buzzer already use this GPIO.
+bool pinReserved(uint8_t pin);
+
+// Combine sense-pin readings (light) with health pings (env / Grove / Portenta).
+// A sense pin that something else uses is never read: analogRead() would switch it
+// to analog input (e.g. GPIO 13 is also the IMU reset line on the current PCB).
 static void checkAttachments() {
   AttachmentType next[2];
-  next[0] = readSensedAttachment(ATTACHMENT_1_SENSE);
-  next[1] = readSensedAttachment(ATTACHMENT_2_SENSE);
+  next[0] = pinReserved(ATTACHMENT_1_SENSE) ? ATT_NONE : readSensedAttachment(ATTACHMENT_1_SENSE);
+  next[1] = pinReserved(ATTACHMENT_2_SENSE) ? ATT_NONE : readSensedAttachment(ATTACHMENT_2_SENSE);
 
   // 1) Release ports held by modules that timed out
   for (uint8_t m = 0; m < HM_COUNT; m++) {
@@ -284,6 +289,7 @@ static void sendEscState() {
 static void updateTogglePin() {
   uint8_t want = attachments[0] == ATT_LIGHT ? ATTACHMENT_1
                : attachments[1] == ATT_LIGHT ? ATTACHMENT_2 : 0;
+  if (want && pinReserved(want)) want = 0;   // never drive a pin the IMU/motors use
   if (want == togglePin) return;
   if (want) { pinMode(want, OUTPUT); digitalWrite(want, LOW); }
   togglePin = want;
@@ -324,10 +330,15 @@ void systemStatus(){
   snprintf(msg, sizeof msg, "temp: %d", getTemp());
   events.send(msg, "temperature", millis());
 
-  // Format once. (Before, this call sat in the loop condition, so the whole report
-  // was rebuilt for every single line sent.)
-  int n = system_monitor_get_lines(buf, sizeof buf, lines, SYSMON_MAX_LINES);
-  for (int j = 0; j < n; j++) events.send(lines[j], "monitoringData", millis());
+  // Monitor report: lowest priority. Skipped when the link is backed up, so it can't
+  // crowd out flight data, and sent as ONE multi-line event instead of ~20 separate
+  // ones (the page splits it on newlines). The lines sit back to back in buf, each
+  // NUL-terminated, so joining them is just turning those NULs into newlines.
+  if (events.avgPacketsWaiting() < 4) {
+    int n = system_monitor_get_lines(buf, sizeof buf, lines, SYSMON_MAX_LINES);
+    for (int j = 0; j + 1 < n; j++) lines[j][strlen(lines[j])] = '\n';
+    if (n > 0) events.send(lines[0], "monitoringData", millis());
+  }
 }
 void armESC(AsyncWebServerRequest *request){
   // Goes through the same safety checks as the serial command (IMU alive, level).
@@ -381,6 +392,13 @@ void aiData(AsyncWebServerRequest *request){
 
 void webApplication(void *pvParameters)
 {
+  system_monitor_begin();   // CPU/heap sampling runs in this task (no separate task)
+
+  // Report attachment pins that clash with the flight hardware (they are skipped).
+  const uint8_t attPins[4] = {ATTACHMENT_1, ATTACHMENT_1_SENSE, ATTACHMENT_2, ATTACHMENT_2_SENSE};
+  for (uint8_t p : attPins)
+    if (pinReserved(p)) logEvent("[pins] attachment GPIO %u is used by the flight hardware - ignored", p);
+
   // togglePin 0 means "not configured". Don't drive GPIO0 (a boot strapping pin).
   if (togglePin) {
     pinMode(togglePin, OUTPUT);
@@ -434,16 +452,19 @@ void webApplication(void *pvParameters)
 
   for(;;){
 
-    // Always drain the queue, but only hand messages to the event source when a
-    // browser is connected and keeping up. Each SSE client buffers unsent messages
-    // on the heap; a stalled client (phone screen off, out of WiFi range) would
-    // otherwise sit on a full buffer until its connection times out.
+    // Flight data (attitude + motor vectors) has priority: always sent while a browser
+    // is connected. It used to be skipped whenever the link was backed up, and with the
+    // motors spinning the WiFi link is slower, so the page froze on the last disarmed
+    // values as soon as you armed. The event source caps each client's queue itself,
+    // so memory stays bounded; the low-priority monitor report is what backs off now.
     count = getFlightData(webQueue, 3);
-    if (events.count() > 0 && events.avgPacketsWaiting() < 8) {
+    if (events.count() > 0) {
       for(int i = 0; i < count; i++) {
         events.send(webQueue[i], "flightData", millis());
       }
     }
+
+    system_monitor_poll();
 
     if (millis() - lastAttachScan >= ATTACH_SCAN_MS) {
       lastAttachScan = millis();

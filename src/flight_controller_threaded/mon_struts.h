@@ -57,7 +57,12 @@ typedef struct {
  * Requires CONFIG_FREERTOS_USE_TRACE_FACILITY, CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
  * and CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID.
  */
-bool system_monitor_start(uint32_t period_ms);
+bool system_monitor_start(uint32_t period_ms);   // (not implemented; see below)
+
+/** Set up sampling. Call once from the task that will poll (the web task). */
+void system_monitor_begin(void);
+/** Call often from that task; takes a new snapshot every REFRESH_MS (5 s). */
+void system_monitor_poll(void);
 
 /**
  * Copy the most recent snapshot into *out. Safe to call from any task, any core.
