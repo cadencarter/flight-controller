@@ -26,8 +26,10 @@ static int getTemp();
 
 static void cmdHelp(int argc, char **argv);
 
+extern char lastCrash[];
 static void cmdStatus(int, char **) {
   Serial.println("-----------------------");
+  if (lastCrash[0]) Serial.printf("!! %s\n", lastCrash);
   Serial.printf("uptime: %lu s\n", (unsigned long)(millis() / 1000));
   // free: now. min: lowest ever since boot. largest: biggest single block that can
   // still be allocated (shrinks with fragmentation even when free stays flat).
