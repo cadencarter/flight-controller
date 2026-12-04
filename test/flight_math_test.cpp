@@ -69,6 +69,12 @@ static void unitTests() {
   // ...but it may unwind (error opposite to the saturated output)
   s3.integral = 20; fm::pidUpdate(-1, -400, 0.005f, true, hot, s3);   // D pins output high, error negative
   CHECK(s3.integral < 20, "could not unwind while saturated");
+  // relax: no integration while the axis rotates faster than iRelax
+  fm::PIDState s5 = {0, 60, 250, 10, 30};
+  for (int i = 0; i < 200; i++) fm::pidUpdate(5, 45, 0.005f, true, g, s5);
+  CHECK(s5.integral == 0, "integrated while rotating faster than iRelax");
+  for (int i = 0; i < 200; i++) fm::pidUpdate(5, 10, 0.005f, true, g, s5);
+  CHECK(s5.integral > 0, "did not integrate while rotating slowly");
   // integration zone: no integration while |error| >= iZone
   fm::PIDState s4 = {0, 60, 250, 10};
   for (int i = 0; i < 200; i++) fm::pidUpdate(30, 0, 0.005f, true, g, s4);
@@ -232,9 +238,39 @@ static void robustness() {
   CHECK(!damped.tipped && fabsf(damped.finalRoll) < 1.0f, "yaw damping upset roll (%.2f)", damped.finalRoll);
 }
 
+// Board armed on the bench and moved around by hand, then put back level. The angle
+// follows a scripted handling sequence (no physics); prints the I term left over.
+static void benchHandling() {
+  const float dt = 0.005f, C2US = 1000000.0f / 250 / 4096;
+  // segments: {target angle deg, seconds to get there, seconds held there}
+  struct Seg { float to, move, hold; };
+  const Seg segs[] = {{8, 0.3f, 0.4f}, {-6, 0.4f, 0.3f}, {5, 0.3f, 0.5f}, {-9, 0.5f, 0.2f},
+                      {7, 0.4f, 0.4f}, {-4, 0.3f, 0.6f}, {9, 0.4f, 0.3f}, {0, 0.5f, 3.0f}};
+  float leftover[2] = {0, 0};
+  for (int relax = 0; relax <= 1; relax++) {
+    fm::PIDGains g = {1.6f, 1.0f, 0.35f, 0};
+    fm::PIDState st = {0, 60, 250, 10, relax ? 30.0f : 0.0f};
+    float ang = 0, heldI = 0;
+    for (int rep = 0; rep < 3; rep++)
+      for (const Seg &sg : segs) {
+        float rate = (sg.to - ang) / sg.move;
+        for (float t = 0; t < sg.move; t += dt) { ang += rate * dt; fm::pidUpdate(-ang, rate, dt, true, g, st); }
+        ang = sg.to;
+        for (float t = 0; t < sg.hold; t += dt) fm::pidUpdate(-ang, 0, dt, true, g, st);
+      }
+    heldI = g.ki * st.integral * C2US;
+    printf("  bench handling, then level   I term left: %+5.1f us  (%s)\n", heldI, relax ? "I relax 30 deg/s" : "no relax");
+    leftover[relax] = fabsf(heldI);
+  }
+  // Holding the frame still at a tilt winds the I term exactly like a real offset in
+  // flight would, so relax can only remove the part built up while moving.
+  CHECK(leftover[1] <= leftover[0], "relax left more I term than no relax");
+}
+
 int main() {
   unitTests();
   robustness();
+  benchHandling();
   printf("Closed-loop sim, 3 s, start at roll +10 / pitch -10 deg, CG offset disturbance:\n");
   runSim(false);
   runSim(true);
