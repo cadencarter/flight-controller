@@ -45,6 +45,7 @@ struct PIDState {
   float iLimit;     // max |I term|, in output units (PWM counts)
   float outLimit;   // max |output|, in output units (PWM counts)
   float iZone;      // only integrate while |error| < iZone degrees (0 = always)
+  float iRelax;     // only integrate while |rate| < iRelax deg/s (0 = always)
   float dRate;      // filtered rate for the D term (internal)
 };
 
@@ -56,6 +57,10 @@ struct PIDState {
 //    (a gust, a hard tilt) and then overshot past level.
 //  - saturation: it never grows in a direction that pushes an output already at its
 //    limit further into the limit.
+//  - relax: no integration while the axis is rotating fast (|rate| >= iRelax). Being
+//    moved around by hand (or a sharp manoeuvre) otherwise winds the I term up, and
+//    once the frame is back on a level surface the error is 0, so nothing unwinds it:
+//    the motors stay unbalanced until the next arm.
 inline float pidUpdate(float error, float measuredRate, float dt, bool integrate,
                        const PIDGains &g, PIDState &s) {
   if (g.dLpfHz > 0.0f) {
@@ -65,7 +70,8 @@ inline float pidUpdate(float error, float measuredRate, float dt, bool integrate
     s.dRate = measuredRate;
   }
   float pd = g.kp * error - g.kd * s.dRate;
-  if (integrate && g.ki > 0.0f && (s.iZone <= 0.0f || fabsf(error) < s.iZone)) {
+  if (integrate && g.ki > 0.0f && (s.iZone <= 0.0f || fabsf(error) < s.iZone) &&
+      (s.iRelax <= 0.0f || fabsf(measuredRate) < s.iRelax)) {
     float iMax = s.iLimit / g.ki;
     float next = clampf(s.integral + error * dt, -iMax, iMax);
     float outNext = pd + g.ki * next;

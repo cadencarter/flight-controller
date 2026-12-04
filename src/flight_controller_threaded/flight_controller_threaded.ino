@@ -102,10 +102,10 @@ fm::PIDGains yawGains   = {0.0f, 0.0f, 0.5f, 0.0f};
 // IMPORTANT: yaw gets a much smaller output ceiling than roll/pitch.
 // Yaw is a rotational nudge; roll/pitch are what actually keep you level
 // and need the majority of the available PWM headroom.
-//                       integral, |I| limit, |out| limit (PWM counts), I zone (deg)
-fm::PIDState rollState  = {0, 60, 250, 10};
-fm::PIDState pitchState = {0, 60, 250, 10};
-fm::PIDState yawState   = {0, 50, 120, 0};
+//                       integral, |I| limit, |out| limit (PWM counts), I zone (deg), I relax (deg/s)
+fm::PIDState rollState  = {0, 60, 250, 10, 30};
+fm::PIDState pitchState = {0, 60, 250, 10, 30};
+fm::PIDState yawState   = {0, 50, 120, 0, 0};
 
 // ---------------- Orientation state (body frame, written by flight task only) ----------------
 volatile float currentRoll = 0, currentPitch = 0, currentYaw = 0;
@@ -445,6 +445,10 @@ static void cmdImu(int, char **) {
                 currentRoll, currentPitch, currentYaw);
   Serial.printf("rate roll %+7.1f  pitch %+7.1f  yaw %+7.1f  (deg/s)\n",
                 gyroRollRate, gyroPitchRate, gyroYawRate);
+  // The I terms are what keep the motors unequal on a level surface after the frame has
+  // been handled while armed; they reset on every arm (or `pid ireset`).
+  Serial.printf("I term (held correction) roll %+5.1f us  pitch %+5.1f us\n",
+                COUNTS_TO_US(rollGains.ki * rollState.integral), COUNTS_TO_US(pitchGains.ki * pitchState.integral));
   Serial.printf("mixer FL %4.0f  FR %4.0f  RL %4.0f  RR %4.0f  (the LOW side should be higher)\n",
                 lastMix[0], lastMix[1], lastMix[2], lastMix[3]);
 }
@@ -477,6 +481,7 @@ static void cmdLevel(int, char **) {
 //   pid                         show all gains
 //   pid rp|roll|pitch|yaw kp|ki|kd <value>     (rp = roll and pitch together)
 //   pid dlpf <Hz>               D-term low-pass for roll and pitch (0 = off)
+//   pid ireset                  clear the I terms now (they also reset on every arm)
 static void printGains() {
   auto pr = [](const char *n, const fm::PIDGains &g) {
     Serial.printf("  %-5s kp %.3f  ki %.3f  kd %.3f  dlpf %.0f Hz\n", n, g.kp, g.ki, g.kd, g.dLpfHz);
@@ -486,6 +491,13 @@ static void printGains() {
 }
 static void cmdPid(int argc, char **argv) {
   if (argc == 1) { printGains(); return; }
+  if (argc == 2 && strcasecmp(argv[1], "ireset") == 0) {
+    // The flight task owns the integrators; a float store is atomic, so zeroing them
+    // here is safe (worst case one loop pass integrates on the old value).
+    rollState.integral = pitchState.integral = yawState.integral = 0;
+    Serial.println("I terms cleared");
+    return;
+  }
   char *end;
   if (argc == 3 && strcasecmp(argv[1], "dlpf") == 0) {
     float hz = strtof(argv[2], &end);
@@ -493,7 +505,7 @@ static void cmdPid(int argc, char **argv) {
     rollGains.dLpfHz = pitchGains.dLpfHz = hz;
     printGains(); return;
   }
-  if (argc != 4) { Serial.println("usage: pid [rp|roll|pitch|yaw kp|ki|kd <value>] | pid dlpf <Hz>"); return; }
+  if (argc != 4) { Serial.println("usage: pid [rp|roll|pitch|yaw kp|ki|kd <value>] | pid dlpf <Hz> | pid ireset"); return; }
   float v = strtof(argv[3], &end);
   if (*end || v < 0 || v > 20) { Serial.println("value must be a number 0..20"); return; }
   fm::PIDGains *targets[2] = {nullptr, nullptr};
