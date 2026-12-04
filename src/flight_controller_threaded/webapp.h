@@ -330,15 +330,15 @@ void systemStatus(){
   snprintf(msg, sizeof msg, "temp: %d", getTemp());
   events.send(msg, "temperature", millis());
 
-  // Monitor report: lowest priority. Skipped when the link is backed up, so it can't
-  // crowd out flight data, and sent as ONE multi-line event instead of ~20 separate
-  // ones (the page splits it on newlines). The lines sit back to back in buf, each
-  // NUL-terminated, so joining them is just turning those NULs into newlines.
-  if (events.avgPacketsWaiting() < 4) {
-    int n = system_monitor_get_lines(buf, sizeof buf, lines, SYSMON_MAX_LINES);
-    for (int j = 0; j + 1 < n; j++) lines[j][strlen(lines[j])] = '\n';
-    if (n > 0) events.send(lines[0], "monitoringData", millis());
-  }
+  // Monitor report: ONE single-line event instead of ~20, lines separated by '|' (the
+  // page splits on it; task names have '|' replaced). Not '\n': some ESPAsyncWebServer
+  // versions end the event at a newline, and the RAM lines after it were lost. The lines
+  // sit back to back in buf, NUL-terminated, so joining is turning those NULs into '|'.
+  // No backlog check: the library caps each client's own queue, and the old average
+  // across clients let one dead connection block the report for everyone.
+  int n = system_monitor_get_lines(buf, sizeof buf, lines, SYSMON_MAX_LINES);
+  for (int j = 0; j + 1 < n; j++) lines[j][strlen(lines[j])] = '|';
+  if (n > 0) events.send(lines[0], "monitoringData", millis());
 }
 void armESC(AsyncWebServerRequest *request){
   // Goes through the same safety checks as the serial command (IMU alive, level).
