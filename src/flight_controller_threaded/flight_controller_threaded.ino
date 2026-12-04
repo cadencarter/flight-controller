@@ -9,6 +9,7 @@
 #include <string.h>
 #include "esp_system.h"   // esp_reset_reason()
 #include "esp_attr.h"     // RTC_NOINIT_ATTR
+#include "esp_timer.h"    // motor watchdog timer
 
 #include "flight_math.h"
 
@@ -238,6 +239,14 @@ void setupIMU() {
   setStage(STAGE_IMU_BEGIN);
   bool found = bno08x.begin_I2C(0x4A, &Wire);
   setStage(STAGE_IMU_ENABLE);
+  if (found) {
+    // The library writes every incoming report through a pointer it only learns on the
+    // first getSensorEvent() call; until then it is NULL. enableReport() below can
+    // receive a report while it waits on a slow/flaky sensor, and the library would
+    // write it through that NULL pointer: a StoreProhibited panic, then a boot loop.
+    // Give it our buffer (a global, so the pointer stays valid) before anything else.
+    bno08x.getSensorEvent(&sensorValue);
+  }
   if (!found) {
     Serial.println("!! BNO085 not found on I2C - arming is disabled !!");
     imuOk = false;
@@ -348,11 +357,40 @@ bool pinReserved(uint8_t pin) {
   return false;
 }
 
+// ---------------- Motor watchdog ----------------
+// The IMU library has unbounded loops (it retries a refused I2C write forever). If the
+// flight task ever stalls in one while armed, the ESC outputs keep sending the last
+// throttle on their own and nothing would stop the motors. A system timer checks every
+// 20 ms that the flight loop is still running; after 100 ms of silence while armed it
+// forces zero throttle and disarms. It only writes the motor outputs and flags, so it
+// cannot get stuck itself; the flight task logs the event when (if) it resumes.
+#define FLIGHT_STALL_MS 100
+volatile uint32_t flightBeatMs = 0;       // flight loop heartbeat (millis)
+volatile bool motorWatchdogTripped = false;
+static void motorWatchdog(void *) {
+  if (armed && (millis() - flightBeatMs) > FLIGHT_STALL_MS) {
+    armed = false;
+    writeMotors(MIN_PWM, MIN_PWM, MIN_PWM, MIN_PWM);
+    motorWatchdogTripped = true;
+  }
+}
+static void startMotorWatchdog() {
+  const esp_timer_create_args_t args = { .callback = motorWatchdog, .arg = nullptr,
+                                         .dispatch_method = ESP_TIMER_TASK, .name = "motor_wd" };
+  esp_timer_handle_t t;
+  if (esp_timer_create(&args, &t) == ESP_OK) esp_timer_start_periodic(t, 20000);
+  else Serial.println("!! motor watchdog could not start");
+}
+
 // ---------------- Arming (shared with web) ----------------
 // Called from CLI/web. The flight task does the actual checks and state reset, so
 // nothing else ever touches the PID state while it is running.
 bool requestArm() {
   if (armed) return true;
+  if (!imuInitDone) {
+    armRefusal = "flight task is stuck starting the IMU (check IMU wiring, then power-cycle)";
+    return false;
+  }
   armRefusal = "";
   armRequest = true;
   for (int i = 0; i < 40 && armRequest; i++) vTaskDelay(pdMS_TO_TICKS(5));
@@ -627,6 +665,11 @@ void flightController(void *pvParameters) {
     float dt = fm::clampf((now - lastUs) * 1e-6f, 0.0005f, 0.02f);
     lastUs = now;
 
+    flightBeatMs = millis();
+    if (motorWatchdogTripped) {
+      motorWatchdogTripped = false;
+      logEvent("[safety] DISARMED by motor watchdog: flight loop stalled > %d ms", FLIGHT_STALL_MS);
+    }
     setStage(STAGE_IMU_READ);
     readIMU();
     setStage(STAGE_RUNNING);
@@ -729,6 +772,7 @@ void setup() {
 
   setStage(STAGE_ESC);
   setupESC();     // ESC signal first, so the ESCs see a valid pulse as early as possible
+  startMotorWatchdog();
   if (temperature_sensor_install(&temp_sensor_config, &temp_handle) == ESP_OK)
     temperature_sensor_enable(temp_handle);
   else temp_handle = NULL;
