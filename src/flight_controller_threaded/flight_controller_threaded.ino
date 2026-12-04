@@ -72,7 +72,6 @@ sh2_SensorValue_t sensorValue;
 // ---------------- Timing ----------------
 // 5 ms = 200 Hz, matching the IMU report rate. (Was 10 ms = 100 Hz despite the comment.)
 const TickType_t periodTicks = pdMS_TO_TICKS(5);
-#define DEBUG_PRINT_EVERY   20        // loops between telemetry messages (20 -> 10 Hz)
 // ---------------- Timing ----------------
 
 // ---------------- Motor output ----------------
@@ -105,15 +104,24 @@ volatile float currentRoll = 0, currentPitch = 0, currentYaw = 0;
 volatile float gyroRollRate = 0, gyroPitchRate = 0, gyroYawRate = 0;
 float yawHold = 0;
 float rollTrim = ROLL_TRIM, pitchTrim = PITCH_TRIM;
-volatile bool     imuOk = false;          // BNO085 found and reports enabled
+// IMU lifecycle. The Adafruit/SH2 driver supports exactly ONE begin_I2C(): it has a
+// single connection slot and no close, so a second begin wipes the working driver
+// state and then fails. Only re-enabling reports is safe to repeat.
+enum ImuState : uint8_t {
+  IMU_ABSENT  = 0,   // nothing answered at the I2C address yet (begin_I2C not called)
+  IMU_STARTED = 1,   // begin_I2C succeeded once; recovery = re-enable reports
+  IMU_FAILED  = 2,   // sensor answered but begin_I2C failed; needs a power cycle
+};
+volatile uint8_t  imuState = IMU_ABSENT;
+volatile bool     imuOk = false;          // imuState == IMU_STARTED
 volatile uint32_t imuLastUs = 0;          // micros() of the last attitude sample
-volatile uint32_t imuResets = 0;
-volatile uint32_t imuI2cHz = 0;           // I2C clock the IMU was last initialised at
-volatile uint32_t imuInitAttempts = 0;
-volatile uint8_t  imuAttitudeReport = 0;  // which SH2 report supplies attitude (see IMU_CONFIGS)
-// Diagnostics for `imu`: what the sensor has actually sent since the last init.
+volatile uint32_t imuResets = 0;          // sensor-side resets seen (reports re-enabled)
+volatile uint32_t imuReenables = 0;       // times we re-enabled reports because data stopped
+volatile uint8_t  imuAttitudeReport = 0;  // SH2 report currently used for attitude
+// Diagnostics for `imu`: what the sensor has sent since reports were last enabled.
 volatile uint32_t imuAttitudeCount = 0, imuGyroCount = 0, imuOtherCount = 0;
 volatile uint8_t  imuLastOtherId = 0;
+volatile uint32_t flightLoopHz = 0;       // measured flight loop rate, updated every second
 
 // ---------------- Shared control state (written by CLI / web, read by flight task) ----------------
 volatile bool armed = false;              // only the flight task sets this true
@@ -142,21 +150,14 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 #define IMU_TIMEOUT_US     100000  // no attitude for 100 ms while armed -> disarm
 #define TILT_CUTOFF_DEG    60.0f   // tilted beyond this while armed -> disarm (crash/flip)
 #define ARM_MAX_TILT_DEG   20.0f   // refuse to arm unless roughly level
-#define IMU_RETRY_MS       1000    // while disarmed: re-init the IMU if silent this long
-// IMU init attempts cycle through these. Entry 0 is exactly what the LuxProtocol
-// sketches use (and what works on this hardware): 100 kHz, plain rotation vector.
-// The game rotation vector leaves out the magnetometer (better near motors), but is
-// only used if the sensor actually delivers it.
-struct ImuConfig { uint32_t hz; uint8_t report; uint32_t intervalUs; };
-// At 100 kHz each report read takes ~2.5 ms, so two reports at 200 Hz would overrun
-// the 5 ms loop: those configs use 100 Hz reports (the loop still runs at 200 Hz).
-static const ImuConfig IMU_CONFIGS[] = {
-  {100000, SH2_ROTATION_VECTOR,      10000},
-  {100000, SH2_GAME_ROTATION_VECTOR, 10000},
-  {400000, SH2_ROTATION_VECTOR,      5000},
-  {400000, SH2_GAME_ROTATION_VECTOR, 5000},
-};
-constexpr int IMU_CONFIG_COUNT = sizeof(IMU_CONFIGS) / sizeof(IMU_CONFIGS[0]);
+#define IMU_RETRY_MS       1000    // while disarmed: check on a silent IMU this often
+#define IMU_I2C_ADDR       0x4A
+// I2C stays at the Wire default (100 kHz), as in the LuxProtocol sketches. At that
+// speed one report read takes ~2.5 ms, so reports run at 100 Hz to leave room in the
+// 5 ms loop (the PID loop still runs at 200 Hz on the latest sample).
+#define IMU_REPORT_US      10000
+#define IMU_MAX_EVENTS     6       // max reports handled per loop pass (keeps the loop moving)
+#define TELEMETRY_MS       100     // flight data to serial/web every 100 ms (10 Hz)
 #define THROTTLE_SLEW      400.0f  // counts/s: arming ramps from idle to throttle_pwm (~1 s)
 
 // ---------------- Threading ----------------
@@ -215,44 +216,60 @@ void logEvent(const char *fmt, ...)  { va_list a; va_start(a, fmt); vlog(true,  
 
 
 // ---------------- BNO085 setup ----------------
-static uint8_t imuConfigIdx = 0;          // flight task only
-
 static bool enableIMUReports() {
-  const ImuConfig &c = IMU_CONFIGS[imuConfigIdx];
-  bool ok = bno08x.enableReport(c.report, c.intervalUs);
-  ok &= bno08x.enableReport(SH2_GYROSCOPE_CALIBRATED, c.intervalUs);
+  imuAttitudeCount = imuGyroCount = imuOtherCount = 0;
+  bool ok = bno08x.enableReport(imuAttitudeReport, IMU_REPORT_US);
+  ok &= bno08x.enableReport(SH2_GYROSCOPE_CALIBRATED, IMU_REPORT_US);
   return ok;
 }
 
-// (Re)initialise the BNO085 at the given I2C clock. Returns true if it answered.
-// A failed report-enable is NOT treated as fatal (the LuxProtocol sketches ignore it
-// too): if reports didn't take, no data arrives and the flight task simply retries.
-// Before, any failure here latched the IMU off until a power cycle, so a single
-// hiccup at boot meant "IMU not reporting" on every arm attempt.
-// Called ONLY from the flight task, which is also the only task that reads the IMU.
-// (Starting it in setup() left it unread for ~3.5 s of startup tune / WiFi setup
-// before the flight task began; moving init into the flight task is what fixed
-// "IMU not reporting" in the LuxProtocol code.)
-static bool imuInit(uint8_t configIdx) {
-  imuConfigIdx = configIdx % IMU_CONFIG_COUNT;
-  const ImuConfig &c = IMU_CONFIGS[imuConfigIdx];
-  imuInitAttempts++;
-  imuI2cHz = c.hz;
-  imuAttitudeReport = c.report;
-  imuAttitudeCount = imuGyroCount = imuOtherCount = 0;
-  Wire.setClock(c.hz);
-  if (!bno08x.begin_I2C(0x4A, &Wire)) return false;
-  enableIMUReports();
-  // The reset flag is deliberately NOT cleared here: if the sensor's reset completes
-  // after this point, readIMU() must see it and re-enable the reports.
-  return true;
+// Plain I2C presence check. Does not touch the SH2 driver, so it is safe to repeat.
+static bool imuPresent() {
+  Wire.beginTransmission(IMU_I2C_ADDR);
+  return Wire.endTransmission() == 0;
+}
+
+// Starts the BNO085 the way the LuxProtocol sketches do (default 100 kHz, plain
+// rotation vector + calibrated gyro). Called ONLY from the flight task, which is
+// also the only task that reads the IMU. begin_I2C() runs at most once, and only
+// after the sensor has answered on the bus.
+static void startIMU() {
+  if (imuState != IMU_ABSENT || !imuPresent()) return;
+  imuAttitudeReport = SH2_ROTATION_VECTOR;
+  if (bno08x.begin_I2C(IMU_I2C_ADDR, &Wire)) {
+    enableIMUReports();
+    imuState = IMU_STARTED;
+    imuOk = true;
+    logEvent("[imu] BNO085 started (0x%02X, 100 kHz, rotation vector)", IMU_I2C_ADDR);
+  } else {
+    imuState = IMU_FAILED;
+    imuOk = false;
+    logEvent("[imu] BNO085 answered but failed to start - power-cycle the drone");
+  }
 }
 
 static void setupIMU() {
   Wire.begin(GYRO_SDA, GYRO_SCL);
-  imuOk = imuInit(0);
-  logEvent("[imu] BNO085 %s at %lu kHz, attitude report %u", imuOk ? "found" : "NOT found (will retry)",
-           (unsigned long)(imuI2cHz / 1000), (unsigned)imuAttitudeReport);
+  startIMU();
+  if (imuState == IMU_ABSENT)
+    logEvent("[imu] nothing at I2C 0x%02X (SDA %d, SCL %d) - will keep checking", IMU_I2C_ADDR, GYRO_SDA, GYRO_SCL);
+}
+
+// Called while disarmed when no attitude has arrived for IMU_RETRY_MS. Never calls
+// begin_I2C() on a started sensor (see ImuState).
+static void recoverIMU() {
+  if (imuState == IMU_ABSENT) { startIMU(); return; }
+  if (imuState != IMU_STARTED) return;
+  // Gyro arriving but no attitude: this sensor isn't sending that attitude report,
+  // so switch between the plain and the game rotation vector.
+  if (imuGyroCount > 0 && imuAttitudeCount == 0)
+    imuAttitudeReport = (imuAttitudeReport == SH2_ROTATION_VECTOR) ? SH2_GAME_ROTATION_VECTOR
+                                                                    : SH2_ROTATION_VECTOR;
+  logEvent("[imu] no attitude for %d ms (got attitude %lu, gyro %lu, other %lu) - re-enabling reports, attitude report %u",
+           IMU_RETRY_MS, (unsigned long)imuAttitudeCount, (unsigned long)imuGyroCount,
+           (unsigned long)imuOtherCount, (unsigned)imuAttitudeReport);
+  imuReenables++;
+  enableIMUReports();
 }
 // ---------------- BNO085 setup ----------------
 
@@ -321,7 +338,7 @@ bool readIMU() {
   }
 
   bool updated = false;
-  while (bno08x.getSensorEvent(&sensorValue)) {
+  for (int n = 0; n < IMU_MAX_EVENTS && bno08x.getSensorEvent(&sensorValue); n++) {
     uint8_t id = sensorValue.sensorId;
     if (id == SH2_ROTATION_VECTOR || id == SH2_GAME_ROTATION_VECTOR) {
       // Both reports carry a quaternion in the same layout (i, j, k, real).
@@ -411,13 +428,14 @@ static void cmdDebug(int argc, char **argv) {
   else Serial.printf("Invalid input: %s\n", argv[1]);
 }
 static void cmdImu(int, char **) {
+  static const char *stateName[] = {"NOT FOUND on I2C", "started", "FAILED to start (power-cycle)"};
   uint32_t age = micros() - imuLastUs;
-  Serial.printf("IMU %s, last attitude %lu ms ago, resets %u, I2C %lu kHz, init attempts %u\n",
-                imuOk ? "found" : "NOT FOUND", (unsigned long)(age / 1000), (unsigned)imuResets,
-                (unsigned long)(imuI2cHz / 1000), (unsigned)imuInitAttempts);
-  Serial.printf("since last init: attitude (report %u) %lu, gyro %lu, other %lu (last other id %u)\n",
-                (unsigned)imuAttitudeReport, (unsigned long)imuAttitudeCount,
-                (unsigned long)imuGyroCount, (unsigned long)imuOtherCount, (unsigned)imuLastOtherId);
+  Serial.printf("IMU %s (0x%02X), last attitude %lu ms ago, sensor resets %u, report re-enables %u\n",
+                stateName[imuState < 3 ? imuState : 0], IMU_I2C_ADDR,
+                imuLastUs ? (unsigned long)(age / 1000) : 0UL, (unsigned)imuResets, (unsigned)imuReenables);
+  Serial.printf("since reports enabled: attitude (report %u) %lu, gyro %lu, other %lu (last other id %u); flight loop %lu Hz\n",
+                (unsigned)imuAttitudeReport, (unsigned long)imuAttitudeCount, (unsigned long)imuGyroCount,
+                (unsigned long)imuOtherCount, (unsigned)imuLastOtherId, (unsigned long)flightLoopHz);
   Serial.printf("roll %+7.2f  pitch %+7.2f  yaw %+7.2f  (deg; +roll = right side down, +pitch = nose up)\n",
                 currentRoll, currentPitch, currentYaw);
   Serial.printf("rate roll %+7.1f  pitch %+7.1f  yaw %+7.1f  (deg/s)\n",
@@ -581,7 +599,7 @@ void flightController(void *pvParameters) {
   const float maxClimbPWM = 300.0f;
 
   float baseThrottle = ARMED_IDLE_PWM;
-  int counter = 0;
+  uint32_t lastTelemetryMs = 0, loopCount = 0, loopCountStartMs = millis();
   uint32_t lastUs = micros();
 
   // Start the IMU here, in the task that reads it, right before the first read.
@@ -602,23 +620,26 @@ void flightController(void *pvParameters) {
     readIMU();
     bool imuFresh = imuOk && (micros() - imuLastUs) < IMU_TIMEOUT_US;
 
-    // --- IMU recovery: only while disarmed (re-init blocks this loop briefly) ---
+    // --- IMU recovery: only while disarmed ---
     if (!armed && !imuFresh && millis() - lastImuRetryMs >= IMU_RETRY_MS) {
       lastImuRetryMs = millis();
-      // Report what the last config produced, then move on to the next one.
-      logEvent("[imu] no attitude data (got: attitude %lu, gyro %lu, other %lu)",
-               (unsigned long)imuAttitudeCount, (unsigned long)imuGyroCount, (unsigned long)imuOtherCount);
-      imuOk = imuInit(imuConfigIdx + 1);
-      logEvent("[imu] re-init #%u at %lu kHz, attitude report %u: %s", (unsigned)imuInitAttempts,
-               (unsigned long)(imuI2cHz / 1000), (unsigned)imuAttitudeReport,
-               imuOk ? "sensor answered" : "sensor not found");
+      recoverIMU();
       lastWakeTime = xTaskGetTickCount();   // don't try to "catch up" the time spent here
       lastUs = micros();
     }
 
+    // --- Loop rate (diagnostic, shown by `imu`) ---
+    loopCount++;
+    if (millis() - loopCountStartMs >= 1000) {
+      flightLoopHz = loopCount * 1000 / (millis() - loopCountStartMs);
+      loopCount = 0; loopCountStartMs = millis();
+    }
+
     // --- Arm request from CLI / web ---
     if (armRequest) {
-      if (!imuFresh)                                     armRefusal = "IMU not reporting (run `imu` on serial for details)";
+      if (imuState == IMU_ABSENT)                        armRefusal = "IMU not found on I2C (check wiring / address)";
+      else if (imuState == IMU_FAILED)                   armRefusal = "IMU failed to start - power-cycle the drone";
+      else if (!imuFresh)                                armRefusal = "IMU not reporting (run `imu` on serial for details)";
       else if (fabsf(currentRoll)  > ARM_MAX_TILT_DEG ||
                fabsf(currentPitch) > ARM_MAX_TILT_DEG)   armRefusal = "not level";
       else {
@@ -673,8 +694,9 @@ void flightController(void *pvParameters) {
     writeMotors(m.FL, m.FR, m.RL, m.RR);
 
   #if DEBUG_PRINT
-    if (++counter >= DEBUG_PRINT_EVERY) {
-      counter = 0;
+    // Time-based, so telemetry keeps flowing even if a slow I2C bus slows the loop.
+    if (millis() - lastTelemetryMs >= TELEMETRY_MS) {
+      lastTelemetryMs = millis();
       // Format expected by the web UI: "Orientation: heading,roll,pitch" and
       // "Motors: FL,FR,RL,RR" in microseconds. Sent as ONE two-line message (the page
       // splits on newlines): every web event is a heap allocation per client, so this
