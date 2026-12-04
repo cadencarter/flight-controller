@@ -7,6 +7,8 @@
 #include "driver/temperature_sensor.h"
 #include <stdarg.h>
 #include <string.h>
+#include "esp_system.h"   // esp_reset_reason()
+#include "esp_attr.h"     // RTC_NOINIT_ATTR
 
 #include "flight_math.h"
 
@@ -172,6 +174,30 @@ temperature_sensor_handle_t temp_handle = NULL;
 temperature_sensor_config_t temp_sensor_config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 70);
 // ---------------- ^ Variable Settings ^ ----------------
 
+// ---------------- Crash breadcrumb ----------------
+// A crash (panic, watchdog) reboots the board immediately (CONFIG_ESP_SYSTEM_PANIC_
+// PRINT_REBOOT), so a crash in startup becomes a boot loop that looks like a lock-up.
+// The current startup stage is kept in RTC memory that survives that reboot; the next
+// boot reports where the last one crashed, and skips the IMU if that's where it was.
+enum BootStage : uint32_t {
+  STAGE_NONE = 0, STAGE_ESC, STAGE_TUNE, STAGE_IMU_BEGIN, STAGE_IMU_ENABLE,
+  STAGE_TASKS, STAGE_RUNNING, STAGE_IMU_READ,
+};
+static const char *stageName(uint32_t s) {
+  static const char *n[] = {"unknown", "ESC setup", "startup tune", "IMU start (begin_I2C)",
+                            "IMU report enable", "starting web/serial tasks", "running",
+                            "running (flight task reading the IMU)"};
+  return s < sizeof(n) / sizeof(n[0]) ? n[s] : "unknown";
+}
+#define STAGE_MAGIC 0xB0075AFEu
+RTC_NOINIT_ATTR static uint32_t bootStage;
+RTC_NOINIT_ATTR static uint32_t bootStageMagic;
+static inline void setStage(uint32_t s) { bootStage = s; bootStageMagic = STAGE_MAGIC; }
+
+char lastCrash[80] = "";                   // filled in setup() if the last boot crashed
+volatile bool imuSkipped = false;         // IMU start crashed last boot: not tried this boot
+volatile bool imuInitDone = false;        // flight task finished (or skipped) IMU start
+
 // ---------------- Logging ----------------
 // always=false: telemetry, only printed on serial when `debug on`.
 // always=true : events (arm/disarm/failsafe), always printed.
@@ -209,7 +235,10 @@ static bool enableIMUReports() {
 void setupIMU() {
   Wire.begin(GYRO_SDA, GYRO_SCL);
   Wire.setClock(400000);   // default 100 kHz makes each BNO085 read take several ms
-  if (!bno08x.begin_I2C(0x4A, &Wire)) {
+  setStage(STAGE_IMU_BEGIN);
+  bool found = bno08x.begin_I2C(0x4A, &Wire);
+  setStage(STAGE_IMU_ENABLE);
+  if (!found) {
     Serial.println("!! BNO085 not found on I2C - arming is disabled !!");
     imuOk = false;
     return;
@@ -583,7 +612,13 @@ void flightController(void *pvParameters) {
   // vTaskDelayUntil into a plain delay, so the period became 10 ms + work time.
   TickType_t lastWakeTime = xTaskGetTickCount();
 
-  setupIMU();
+  if (imuSkipped) {
+    logEvent("[imu] NOT started: %s. Check the IMU wiring/connector, then reboot.", lastCrash);
+  } else {
+    setupIMU();
+  }
+  setStage(STAGE_RUNNING);
+  imuInitDone = true;     // setup() waits for this before starting the web/serial tasks
 
   for(;;){
     vTaskDelayUntil(&lastWakeTime, periodTicks);
@@ -592,12 +627,15 @@ void flightController(void *pvParameters) {
     float dt = fm::clampf((now - lastUs) * 1e-6f, 0.0005f, 0.02f);
     lastUs = now;
 
+    setStage(STAGE_IMU_READ);
     readIMU();
+    setStage(STAGE_RUNNING);
     bool imuFresh = imuOk && (micros() - imuLastUs) < IMU_TIMEOUT_US;
 
     // --- Arm request from CLI / web ---
     if (armRequest) {
-      if (!imuFresh)                                     armRefusal = "IMU not reporting";
+      if (imuSkipped)                                    armRefusal = "IMU skipped: last boot crashed while starting it (see `status`)";
+      else if (!imuFresh)                                armRefusal = "IMU not reporting";
       else if (fabsf(currentRoll)  > ARM_MAX_TILT_DEG ||
                fabsf(currentPitch) > ARM_MAX_TILT_DEG)   armRefusal = "not level";
       else {
@@ -674,6 +712,22 @@ void flightController(void *pvParameters) {
 // ---------------- System Management ----------------
 void setup() {
   Serial.begin(115200);
+
+  // Did the last boot crash? (See "Crash breadcrumb".)
+  esp_reset_reason_t why = esp_reset_reason();
+  bool crashed = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT ||
+                 why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
+  uint32_t lastStage = (bootStageMagic == STAGE_MAGIC) ? bootStage : STAGE_NONE;
+  if (crashed) {
+    snprintf(lastCrash, sizeof lastCrash, "last boot crashed (%s) during: %s",
+             why == ESP_RST_PANIC ? "panic" : "watchdog", stageName(lastStage));
+    Serial.printf("!! %s\n", lastCrash);
+    // Crashed while starting the IMU: don't try again this boot, so the board stays up
+    // (serial + web) instead of boot-looping. A manual reboot/power cycle retries it.
+    imuSkipped = (lastStage == STAGE_IMU_BEGIN || lastStage == STAGE_IMU_ENABLE);
+  }
+
+  setStage(STAGE_ESC);
   setupESC();     // ESC signal first, so the ESCs see a valid pulse as early as possible
   if (temperature_sensor_install(&temp_sensor_config, &temp_handle) == ESP_OK)
     temperature_sensor_enable(temp_handle);
@@ -683,12 +737,32 @@ void setup() {
   // NOTE: BUZZER (notes.h) is GPIO 15, which is also the IMU's SDA on this PCB. The tune
   // must stay BEFORE the flight task starts I2C (it does: tasks are created below).
   // Playing tone() after that would take the SDA pin away from the IMU.
+  setStage(STAGE_TUNE);
   setupTune();
 
   // Create the queues before any task that uses them.
   logQueueCMD = xQueueCreate(LOG_QUEUE_LEN, sizeof(LogMsg));
   #if ENABLE_WEB
     logQueueWEB = xQueueCreate(LOG_QUEUE_LEN, sizeof(LogMsg));
+  #endif
+
+  // Flight Thread FIRST: it starts the IMU, and nothing else should be running while it
+  // does (WiFi bring-up competes for the CPU, and a crash there would be blamed on the
+  // IMU by the breadcrumb). Wait up to 3 s for it; if the IMU start hangs, carry on so
+  // serial and the web page still come up.
+  xTaskCreatePinnedToCore(
+    flightController,               // task function
+    "FlightCtrl",                   // name
+    8192,                           // stack size (bytes) — increase if stack overflow occurs
+    NULL,                           // parameter
+    24,                             // priority (higher = more urgent; was 1)
+    &FlightThread,                  // handle
+    1                               // core
+  );
+  for (int i = 0; i < 300 && !imuInitDone; i++) vTaskDelay(pdMS_TO_TICKS(10));
+  if (!imuInitDone) Serial.println("!! IMU start is taking over 3 s (stuck?) - starting web/serial anyway");
+
+  #if ENABLE_WEB
     xTaskCreate(
       webApplication,               // task function
       "WebApplication",             // name
@@ -712,19 +786,6 @@ void setup() {
   #endif
 
   // (No separate monitoring task: the web task samples CPU/heap itself.)
-
-  // Flight Thread
-  xTaskCreatePinnedToCore(
-    flightController,               // task function
-    "FlightCtrl",                   // name
-    8192,                           // stack size (bytes) — increase if stack overflow occurs
-    NULL,                           // parameter
-    24,                             // priority (higher = more urgent; was 1)
-    &FlightThread,                  // handle
-    1                               // core
-  );
-
-
 }
 
 void loop() {
