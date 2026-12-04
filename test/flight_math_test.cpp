@@ -75,10 +75,14 @@ static void unitTests() {
   CHECK(s5.integral == 0, "integrated while rotating faster than iRelax");
   for (int i = 0; i < 200; i++) fm::pidUpdate(5, 10, 0.005f, true, g, s5);
   CHECK(s5.integral > 0, "did not integrate while rotating slowly");
-  // integration zone: no integration while |error| >= iZone
+  // integration zone: no GROWTH while |error| >= iZone ...
   fm::PIDState s4 = {0, 60, 250, 10};
   for (int i = 0; i < 200; i++) fm::pidUpdate(30, 0, 0.005f, true, g, s4);
   CHECK(s4.integral == 0, "integrated outside the I zone");
+  // ... but an existing I term may always shrink, even outside the zone / while rotating fast
+  fm::PIDState s6 = {40, 60, 250, 10, 30};
+  fm::pidUpdate(-25, 60, 0.005f, true, g, s6);
+  CHECK(s6.integral < 40, "I term could not unwind outside the zone");
   for (int i = 0; i < 200; i++) fm::pidUpdate(5, 0, 0.005f, true, g, s4);
   CHECK(s4.integral > 0, "did not integrate inside the I zone");
 }
@@ -267,8 +271,29 @@ static void benchHandling() {
   CHECK(leftover[1] <= leftover[0], "relax left more I term than no relax");
 }
 
+// Takeoff with a wound-up I term (left over from the bench): it must drain, not freeze.
+static void preloadedTakeoff() {
+  const float R2D = 57.2957795f, dt = 0.005f;
+  Sim sim;
+  fm::PIDGains g = {1.6f, 1.0f, 0.35f, 0};
+  fm::PIDState sR = {37.0f / g.ki, 60, 250, 10, 30}, sP = {0, 60, 250, 10, 30};   // 37 counts = measured on the bench
+  float peak = 0;
+  for (int k = 0; k < 2400; k++) {                                                 // 12 s
+    float ro = fm::pidUpdate(-sim.ang[0] * R2D, sim.rate[0] * R2D, dt, true, g, sR);
+    float po = fm::pidUpdate(-sim.ang[1] * R2D, sim.rate[1] * R2D, dt, true, g, sP);
+    fm::Mix m = fm::mixQuadX(1475, ro, po, 0, true, 1178, 2512);
+    int cmd[4]; for (int i = 0; i < 4; i++) cmd[i] = (int)m.m[i];
+    sim.step(cmd, dt);
+    peak = fmaxf(peak, fabsf(sim.ang[0] * R2D));
+  }
+  printf("  takeoff with 37 counts of wound-up roll I   peak tilt %.1f deg, after 12 s roll %.2f deg, I %.1f counts\n",
+         peak, sim.ang[0] * R2D, g.ki * sR.integral);
+  CHECK(fabsf(sim.ang[0] * R2D) < 1.0f, "preloaded I term froze the drone at %.1f deg", sim.ang[0] * R2D);
+}
+
 int main() {
   unitTests();
+  preloadedTakeoff();
   robustness();
   benchHandling();
   printf("Closed-loop sim, 3 s, start at roll +10 / pitch -10 deg, CG offset disturbance:\n");
