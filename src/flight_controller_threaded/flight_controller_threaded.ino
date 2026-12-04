@@ -108,6 +108,8 @@ float rollTrim = ROLL_TRIM, pitchTrim = PITCH_TRIM;
 volatile bool     imuOk = false;          // BNO085 found and reports enabled
 volatile uint32_t imuLastUs = 0;          // micros() of the last attitude sample
 volatile uint32_t imuResets = 0;
+volatile uint32_t imuI2cHz = 0;           // I2C clock the IMU was last initialised at
+volatile uint32_t imuInitAttempts = 0;
 
 // ---------------- Shared control state (written by CLI / web, read by flight task) ----------------
 volatile bool armed = false;              // only the flight task sets this true
@@ -136,6 +138,9 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 #define IMU_TIMEOUT_US     100000  // no attitude for 100 ms while armed -> disarm
 #define TILT_CUTOFF_DEG    60.0f   // tilted beyond this while armed -> disarm (crash/flip)
 #define ARM_MAX_TILT_DEG   20.0f   // refuse to arm unless roughly level
+#define IMU_RETRY_MS       1000    // while disarmed: re-init the IMU if silent this long
+#define IMU_I2C_FAST_HZ    400000
+#define IMU_I2C_SLOW_HZ    100000  // Wire default; what the LuxProtocol sketches use
 #define THROTTLE_SLEW      400.0f  // counts/s: arming ramps from idle to throttle_pwm (~1 s)
 
 // ---------------- Threading ----------------
@@ -203,17 +208,28 @@ static bool enableIMUReports() {
   return ok;
 }
 
+// (Re)initialise the BNO085 at the given I2C clock. Returns true if it answered.
+// A failed report-enable is NOT treated as fatal (the LuxProtocol sketches ignore it
+// too): if reports didn't take, no data arrives and the flight task simply retries.
+// Before, any failure here latched the IMU off until a power cycle, so a single
+// hiccup at boot meant "IMU not reporting" on every arm attempt.
+static bool imuInit(uint32_t hz) {
+  imuInitAttempts++;
+  imuI2cHz = hz;
+  Wire.setClock(hz);
+  if (!bno08x.begin_I2C(0x4A, &Wire)) return false;
+  enableIMUReports();
+  bno08x.wasReset();   // clear the reset flag from this init so readIMU() only reports real resets
+  return true;
+}
+
 void setupIMU() {
   Wire.begin(GYRO_SDA, GYRO_SCL);
-  Wire.setClock(400000);   // default 100 kHz makes each BNO085 read take several ms
-  if (!bno08x.begin_I2C(0x4A, &Wire)) {
-    Serial.println("!! BNO085 not found on I2C - arming is disabled !!");
-    imuOk = false;
-    return;
-  }
-  imuOk = enableIMUReports();
-  if (!imuOk) Serial.println("!! BNO085 report enable failed - arming is disabled !!");
-  bno08x.wasReset();   // clear the power-on reset flag so readIMU() only reports real resets
+  // 400 kHz first: at 100 kHz the two 200 Hz reports take most of each 5 ms loop.
+  // If the IMU doesn't deliver data, the flight task retries, alternating with 100 kHz.
+  imuOk = imuInit(IMU_I2C_FAST_HZ);
+  Serial.printf("BNO085 %s at %lu kHz\n", imuOk ? "found" : "NOT found (will keep retrying)",
+                (unsigned long)(imuI2cHz / 1000));
 }
 // ---------------- BNO085 setup ----------------
 
@@ -361,8 +377,9 @@ static void cmdDebug(int argc, char **argv) {
 }
 static void cmdImu(int, char **) {
   uint32_t age = micros() - imuLastUs;
-  Serial.printf("IMU %s, last sample %lu ms ago, resets %u\n",
-                imuOk ? "OK" : "NOT AVAILABLE", (unsigned long)(age / 1000), (unsigned)imuResets);
+  Serial.printf("IMU %s, last sample %lu ms ago, resets %u, I2C %lu kHz, init attempts %u\n",
+                imuOk ? "found" : "NOT FOUND", (unsigned long)(age / 1000), (unsigned)imuResets,
+                (unsigned long)(imuI2cHz / 1000), (unsigned)imuInitAttempts);
   Serial.printf("roll %+7.2f  pitch %+7.2f  yaw %+7.2f  (deg; +roll = right side down, +pitch = nose up)\n",
                 currentRoll, currentPitch, currentYaw);
   Serial.printf("rate roll %+7.1f  pitch %+7.1f  yaw %+7.1f  (deg/s)\n",
@@ -532,6 +549,7 @@ void flightController(void *pvParameters) {
   // Initialise ONCE. Resetting it every iteration (as before) turns
   // vTaskDelayUntil into a plain delay, so the period became 10 ms + work time.
   TickType_t lastWakeTime = xTaskGetTickCount();
+  uint32_t lastImuRetryMs = millis();   // give the boot-time init a full retry period
 
   for(;;){
     vTaskDelayUntil(&lastWakeTime, periodTicks);
@@ -543,9 +561,20 @@ void flightController(void *pvParameters) {
     readIMU();
     bool imuFresh = imuOk && (micros() - imuLastUs) < IMU_TIMEOUT_US;
 
+    // --- IMU recovery: only while disarmed (re-init blocks this loop briefly) ---
+    if (!armed && !imuFresh && millis() - lastImuRetryMs >= IMU_RETRY_MS) {
+      lastImuRetryMs = millis();
+      uint32_t hz = (imuI2cHz == IMU_I2C_FAST_HZ) ? IMU_I2C_SLOW_HZ : IMU_I2C_FAST_HZ;
+      imuOk = imuInit(hz);
+      logEvent("[imu] no data - re-init #%u at %lu kHz: %s", (unsigned)imuInitAttempts,
+               (unsigned long)(hz / 1000), imuOk ? "sensor answered" : "sensor not found");
+      lastWakeTime = xTaskGetTickCount();   // don't try to "catch up" the time spent here
+      lastUs = micros();
+    }
+
     // --- Arm request from CLI / web ---
     if (armRequest) {
-      if (!imuFresh)                                     armRefusal = "IMU not reporting";
+      if (!imuFresh)                                     armRefusal = "IMU not reporting (run `imu` on serial for details)";
       else if (fabsf(currentRoll)  > ARM_MAX_TILT_DEG ||
                fabsf(currentPitch) > ARM_MAX_TILT_DEG)   armRefusal = "not level";
       else {
@@ -673,7 +702,9 @@ void setup() {
     "FlightCtrl",                   // name
     8192,                           // stack size (bytes) — increase if stack overflow occurs
     NULL,                           // parameter
-    24,                             // priority (higher = more urgent; was 1)
+    10,                             // priority: above our web/serial tasks (5) and async_tcp,
+                                    // below the system tasks (esp_timer 22, wifi 23, ipc 24).
+                                    // Was 24; LuxProtocol's testing branch lowered it to 5.
     &FlightThread,                  // handle
     1                               // core
   );
