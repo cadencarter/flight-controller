@@ -16,7 +16,7 @@
 #include "core_usage.h"
 #include "notes.h"
 
-#define BNO08X_RESET -1
+#define BNO08X_RESET 13
 Adafruit_BNO08x bno08x(BNO08X_RESET);
 sh2_SensorValue_t sensorValue;
 
@@ -27,14 +27,14 @@ sh2_SensorValue_t sensorValue;
 // motor is where. Each name here must be the motor at that PHYSICAL corner:
 // FL = front-left, FR = front-right, RL = rear-left, RR = rear-right.
 // If `motor fl` spins some other corner, swap the pin numbers here.
-#define FL_M 39
-#define FR_M 38
-#define RL_M 36
-#define RR_M 37
+#define FL_M 7    //M4
+#define FR_M 2    //M2
+#define RL_M 1    //M1
+#define RR_M 6    //M3
 
 // --- IMU I2C Pins
-#define GYRO_SDA 9      //QWIIC - Blue
-#define GYRO_SCL 10     //QWIIC - Yellow
+#define GYRO_SDA 15      //QWIIC - Blue
+#define GYRO_SCL 16     //QWIIC - Yellow
 
 // --- Status LED Pins
 //#define R_LED = 5;
@@ -533,6 +533,8 @@ void flightController(void *pvParameters) {
   // vTaskDelayUntil into a plain delay, so the period became 10 ms + work time.
   TickType_t lastWakeTime = xTaskGetTickCount();
 
+  setupIMU();
+
   for(;;){
     vTaskDelayUntil(&lastWakeTime, periodTicks);
 
@@ -623,7 +625,6 @@ void flightController(void *pvParameters) {
 void setup() {
   Serial.begin(115200);
   setupESC();     // ESC signal first, so the ESCs see a valid pulse as early as possible
-  setupIMU();
   if (temperature_sensor_install(&temp_sensor_config, &temp_handle) == ESP_OK)
     temperature_sensor_enable(temp_handle);
   else temp_handle = NULL;
