@@ -61,6 +61,10 @@ struct PIDState {
 //    moved around by hand (or a sharp manoeuvre) otherwise winds the I term up, and
 //    once the frame is back on a level surface the error is 0, so nothing unwinds it:
 //    the motors stay unbalanced until the next arm.
+// The zone and relax only stop the I term GROWING. Shrinking it (error pushing it back
+// toward zero) is always allowed: otherwise an I term that itself tilts the drone past
+// the zone freezes, and the drone settles into a permanent lean where P just balances
+// the stuck I term (sim: 36 us of I at takeoff -> stuck at 25 deg).
 inline float pidUpdate(float error, float measuredRate, float dt, bool integrate,
                        const PIDGains &g, PIDState &s) {
   if (g.dLpfHz > 0.0f) {
@@ -70,8 +74,10 @@ inline float pidUpdate(float error, float measuredRate, float dt, bool integrate
     s.dRate = measuredRate;
   }
   float pd = g.kp * error - g.kd * s.dRate;
-  if (integrate && g.ki > 0.0f && (s.iZone <= 0.0f || fabsf(error) < s.iZone) &&
-      (s.iRelax <= 0.0f || fabsf(measuredRate) < s.iRelax)) {
+  bool unwinding = (s.integral > 0.0f && error < 0.0f) || (s.integral < 0.0f && error > 0.0f);
+  bool growOk = (s.iZone <= 0.0f || fabsf(error) < s.iZone) &&
+                (s.iRelax <= 0.0f || fabsf(measuredRate) < s.iRelax);
+  if (integrate && g.ki > 0.0f && (unwinding || growOk)) {
     float iMax = s.iLimit / g.ki;
     float next = clampf(s.integral + error * dt, -iMax, iMax);
     float outNext = pd + g.ki * next;
