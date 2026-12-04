@@ -364,12 +364,13 @@ onStream(FLIGHT_EVENT, e => {
     flight.minOff = Math.min(flight.minOff, flight.last - id);
     flight.lag = flight.last - id - flight.minOff;
   }
-  for (const line of String(e.data).split("\n")) { flight.raw = line.trim(); handleFlightLine(flight.raw); }
+  // Parts are separated by "|" (firmware) or newlines (older firmware / serial viewer).
+  for (const line of String(e.data).split(/[\n|]/)) { flight.raw = line.trim(); handleFlightLine(flight.raw); }
   flight.dirty = true;
 });
 
 // Motor map: front motors on the top row, rear on the bottom.
-const motorCards = [1, 0, 2, 3].map(i => {
+const motorCards = [0, 1, 2, 3].map(i => {   // MOTORS is FL, FR, RL, RR: front row left-right, then rear
   const m = MOTORS[i], el = document.createElement("div");
   el.className = "motor"; el.style.setProperty("--c", m.color);
   el.innerHTML = `<div class="ring"><b>--</b></div><div class="m-name">${m.name}</div><div class="m-pos">${m.pos}</div><div class="m-val">— µs</div>`;
@@ -559,7 +560,7 @@ onStream(TEMP_EVENT, e => {
 });
 onStream(MONITOR_EVENT, e => {
   noteAlive();
-  for (const line of String(e.data).split("\n")) if (line.trim()) handleMonitorLine(line.trim());
+  for (const line of String(e.data).split(/[\n|]/)) if (line.trim()) handleMonitorLine(line.trim());
 });
 
 // ---- Attachments: what is installed decides which panels show ----

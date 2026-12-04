@@ -280,7 +280,7 @@ int system_monitor_get_lines(char *buf, size_t buf_size, char **lines, int max_l
 
         char name[SYSMON_NAME_LEN];
         for (int k = 0; k < SYSMON_NAME_LEN; k++) {
-            name[k] = (t->name[k] == ',') ? '_' : t->name[k];
+            name[k] = (t->name[k] == ',' || t->name[k] == '|') ? '_' : t->name[k];
         }
         name[SYSMON_NAME_LEN - 1] = '\0';
 

@@ -655,10 +655,12 @@ void flightController(void *pvParameters) {
     if (++counter >= DEBUG_PRINT_EVERY) {
       counter = 0;
       // Format expected by the web UI: "Orientation: heading,roll,pitch" and
-      // "Motors: FL,FR,RL,RR" in microseconds. Sent as ONE two-line message (the page
-      // splits on newlines): every web event is a heap allocation per client, so this
-      // halves the allocations vs. two messages.
-      logf("Orientation: %.1f, %.2f, %.2f\nMotors: %.0f, %.0f, %.0f, %.0f",
+      // "Motors: FL,FR,RL,RR" in microseconds, as ONE single-line message with the two
+      // parts separated by '|' (the page splits on it). Never put '\n' in an event:
+      // some ESPAsyncWebServer versions end the event at the newline, and the rest
+      // arrives as an unnamed event the page ignores (that is how the Motors part,
+      // and with it the vectors and motor cards, went missing).
+      logf("Orientation: %.1f, %.2f, %.2f|Motors: %.0f, %.0f, %.0f, %.0f",
            currentYaw, currentRoll, currentPitch,
            COUNTS_TO_US(m.FL), COUNTS_TO_US(m.FR), COUNTS_TO_US(m.RL), COUNTS_TO_US(m.RR));
     }
