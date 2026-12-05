@@ -14,6 +14,8 @@ extern TaskHandle_t FlightThread, CLIThread, WEBThread;
 constexpr int MAX_ARGS = 8;
 
 // --- Functions in main.ino --- //
+const char *devSave();      // dev mode / `pid save`, `pid defaults`
+void devDefaults();
 static void cmdThrottle(int argc, char **argv);
 static void cmdESC(int argc, char **argv);
 static void cmdDebug(int argc, char **argv);

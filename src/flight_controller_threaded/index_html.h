@@ -58,6 +58,12 @@ const char PAGE[] PROGMEM = R"rawliteral(
 /* ---- Environment panel + module status table ---- */
 .env-list{margin:22px 0 14px;transition:opacity .2s}.env-list.stale{opacity:.5}.env-list li.env-head{display:block;margin-top:6px;padding:0;background:none;border:0;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
 .throttle{margin:0 0 14px}.thr-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.thr-head b{font-size:25px;font-weight:500;font-variant-numeric:tabular-nums}#thr{display:block;width:100%;height:40px;margin:6px 0 2px;accent-color:var(--accent)}#thr-note.warn{color:var(--err);font-weight:600}.kill{margin-top:12px;background:#c0392b;color:#fff}.kill:disabled{opacity:.5}
+.pref-buttons{display:flex;gap:8px;flex-wrap:wrap}.layout-toggle[aria-pressed="true"]{border-color:var(--accent);color:var(--accent)}
+.dev{grid-column:1/-1}.dev-note{margin:16px 0 0}.dev-note.warn{color:var(--err);border-color:var(--err)}.dev-link{display:flex;align-items:center;gap:8px;margin:16px 0 4px;font-size:13px;color:var(--muted)}.dev-link input{accent-color:var(--accent);width:16px;height:16px}
+.dev-table{width:100%;border-collapse:collapse;margin:8px 0;font-size:13px}.dev-table th{font-size:11px;color:var(--muted);text-align:left;font-weight:600;padding:6px 8px;letter-spacing:.06em}.dev-table tbody th{font-size:13px;color:var(--ink);letter-spacing:0}.dev-table td{padding:6px 8px}
+.dev-table input,.dev-inline input{width:100%;min-width:60px;box-sizing:border-box;padding:9px 10px;border-radius:8px;background:var(--surface);color:var(--ink);border:1px solid var(--edge);font:inherit;font-variant-numeric:tabular-nums}.dev-table input:disabled{opacity:.45}.dev-table input.changed,.dev-inline input.changed{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.dev-i{font-variant-numeric:tabular-nums;color:var(--muted);white-space:nowrap;text-align:right}.dev-inline{display:flex;flex-wrap:wrap;gap:12px 28px;align-items:center;font-size:13px;margin:8px 0 18px;color:var(--muted)}.dev-inline b{color:var(--ink);font-weight:500;font-variant-numeric:tabular-nums}.dev-inline input{width:90px;margin:0 6px}
+.dev-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
 .light-sync{display:block;margin-top:12px;font-size:12px;color:var(--muted)}.light-sync select{display:block;width:100%;margin-top:6px;padding:10px 12px;border-radius:8px;background:var(--surface);color:var(--ink);border:1px solid var(--edge);font:inherit;font-size:13px}
 .empty-note{min-height:150px;display:grid;place-content:center;gap:4px;margin:22px 0 4px;text-align:center}.empty-note b{font-size:18px;font-weight:500}
 .modules{border-top:1px solid var(--line);padding:20px 0 22px}.modules h3{margin:0 0 12px;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
@@ -76,7 +82,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <button id="theme-light" type="button" data-theme="light" aria-pressed="false">Light</button>
 <button id="theme-dark" type="button" data-theme="dark" aria-pressed="false">Dark</button>
 </div>
-<button id="layout-toggle" class="layout-toggle" type="button">Use phone layout</button>
+<div class="pref-buttons"><button id="dev-toggle" class="layout-toggle" type="button" aria-pressed="false">Dev mode</button><button id="layout-toggle" class="layout-toggle" type="button">Use phone layout</button></div>
 </div>
 <div class="grid" id="grid">
 <section class="panel half" id="light-panel" aria-labelledby="light-title" hidden>
@@ -108,6 +114,16 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <p class="hint mono v-meta">Last frame: —</p>
 </section>
 </template>
+<section class="panel dev" id="dev-panel" aria-labelledby="dev-title" hidden>
+<div class="panel-head"><div><p class="eyebrow">Developer</p><h2 id="dev-title">PID tuning</h2></div><span id="dev-tag" class="number">—</span></div>
+<p id="dev-note" class="esc-note dev-note">Changes apply on the next flight-loop pass, also in flight. Tune tethered, one value at a time.</p>
+<label class="dev-link"><input type="checkbox" id="dev-linkrp" checked> Link roll &amp; pitch (same gains for both)</label>
+<div class="table-wrap" style="max-height:none"><table class="dev-table"><thead><tr><th scope="col">Axis</th><th scope="col">kp</th><th scope="col">ki</th><th scope="col">kd</th><th scope="col" style="text-align:right">I term</th></tr></thead><tbody id="dev-rows"></tbody></table></div>
+<p id="dev-yaw-note" class="hint" hidden>Yaw gains are stored but unused: yaw correction is off in the firmware (ENABLE_YAW_CORRECTION).</p>
+<div class="dev-inline"><label>D filter<input id="dev-dlpf" type="number" inputmode="decimal" min="0" max="200" step="1">Hz (0 = off)</label><span>Trim <b id="dev-trim">—</b></span><span>Attitude <b id="dev-att">—</b></span></div>
+<div class="dev-actions"><button id="dev-apply" class="primary" type="button">Apply changes</button><button id="dev-ireset" class="secondary" type="button">Reset I terms</button><button id="dev-level" class="secondary" type="button">Level now</button><button id="dev-save" class="secondary" type="button">Save to flash</button><button id="dev-defaults" class="secondary" type="button">Restore defaults</button></div>
+<p id="dev-msg" class="msg" role="status"></p>
+</section>
 <section class="panel flight" id="flight-panel" aria-labelledby="flight-title">
 <div class="panel-head"><div><p class="eyebrow">Flight data</p><h2 id="flight-title">Attitude &amp; motor output</h2></div><span id="flight-tag" class="live-tag">Awaiting stream</span></div>
 <div class="flight-body">
@@ -942,6 +958,118 @@ onStream("aiData", e => {   // "dx: 1.5, dy: -0.8" or "dx: 1.5, dy: -0.8, w: 40,
     for (const v of Object.values(visionPanels)) if (!v.el.hidden && v.img) visionDraw(v, v.img);   // move the marker now, not at the next frame
   }
 });
+
+// ---- Dev mode: live PID tuning ----
+// Talks to /dev/pid on the controller. Inputs you have edited are outlined and are not
+// overwritten by the 1 s refresh until you apply (or discard by reloading).
+const DEV_AXES = ["roll", "pitch", "yaw"], DEV_TERMS = ["kp", "ki", "kd"];
+const dev = {on: false, timer: 0, busy: false, data: null};
+$("dev-rows").innerHTML = DEV_AXES.map(a => `<tr><th scope="row">${a[0].toUpperCase() + a.slice(1)}</th>` +
+  DEV_TERMS.map(t => `<td><input id="dev-${a}-${t}" type="number" inputmode="decimal" min="0" max="20" step="0.01" aria-label="${a} ${t}"></td>`).join("") +
+  `<td class="dev-i" id="dev-${a}-i">—</td></tr>`).join("");
+const devFields = () => [...DEV_AXES.flatMap(a => DEV_TERMS.map(t => $(`dev-${a}-${t}`))), $("dev-dlpf")];
+const devFmt = n => String(Math.round(n * 1000) / 1000);
+function devLinked() { return $("dev-linkrp").checked; }
+function devMirror() {   // linked: pitch shows (and will get) the roll values
+  for (const t of DEV_TERMS) {
+    const r = $(`dev-roll-${t}`), p = $(`dev-pitch-${t}`);
+    p.disabled = devLinked();
+    if (devLinked() && p.value !== r.value) { p.value = r.value; p.classList.toggle("changed", r.classList.contains("changed") || (dev.data && +r.value !== dev.data.pitch[t])); }
+  }
+}
+function devButtons() {
+  const armed = !!(dev.data && dev.data.armed), off = !connected || dev.busy || rebooting;
+  for (const id of ["dev-apply", "dev-ireset", "dev-defaults"]) $(id).disabled = off;
+  $("dev-level").disabled = off || armed;
+  $("dev-save").disabled = off || armed;
+  const note = $("dev-note");
+  note.classList.toggle("warn", armed);
+  note.textContent = armed ? "ARMED: changes reach the motors on the next flight-loop pass. Save and Level need the drone disarmed."
+                           : "Changes apply on the next flight-loop pass, also in flight. Tune tethered, one value at a time.";
+}
+function devFill(d, force) {
+  dev.data = d;
+  const put = (el, v) => { if (force || (!el.classList.contains("changed") && document.activeElement !== el)) { el.value = devFmt(v); el.classList.remove("changed"); } };
+  for (const a of DEV_AXES) {
+    for (const t of DEV_TERMS) put($(`dev-${a}-${t}`), d[a][t]);
+    const i = d.i_us[a];
+    $(`dev-${a}-i`).textContent = (i >= 0 ? "+" : "") + i.toFixed(1) + " µs";
+  }
+  put($("dev-dlpf"), d.dlpf);
+  $("dev-trim").textContent = `roll ${d.trim.roll.toFixed(2)}°, pitch ${d.trim.pitch.toFixed(2)}°`;
+  $("dev-att").textContent = `roll ${d.att.roll.toFixed(2)}°, pitch ${d.att.pitch.toFixed(2)}°`;
+  $("dev-tag").textContent = d.saved ? "Saved in flash" : "Not saved";
+  $("dev-yaw-note").hidden = d.yawOn;
+  devMirror(); devButtons();
+}
+function devSay(text, ok) { $("dev-msg").textContent = text; $("dev-msg").classList.toggle("ok", !!ok); }
+async function devCall(path, method) {   // -> parsed JSON; throws with the controller's message
+  return JSON.parse(await request(path, 3000, method));
+}
+async function devRun(path, okText) {
+  if (dev.busy) return false;
+  dev.busy = true; devButtons();
+  try { devFill(await devCall(path, "POST"), true); devSay(okText, true); return true; }
+  catch (e) { devSay((e && e.name !== "AbortError" && e.message) || "No reply from the controller.", false); return false; }
+  finally { dev.busy = false; devButtons(); }
+}
+async function devApply() {
+  if (dev.busy) return;
+  const changed = el => el.classList.contains("changed");
+  for (const el of devFields()) {
+    if (!changed(el)) continue;
+    const v = Number(el.value), max = el.id === "dev-dlpf" ? 200 : 20;
+    if (el.value.trim() === "" || !isFinite(v) || v < 0 || v > max) { el.focus(); return devSay(`${el.getAttribute("aria-label") || "D filter"} must be 0 to ${max}.`); }
+  }
+  const calls = [];
+  const axisCall = (axis, src) => `/dev/pid?axis=${axis}&` + DEV_TERMS.map(t => `${t}=${encodeURIComponent($(`dev-${src}-${t}`).value.trim())}`).join("&");
+  const any = a => DEV_TERMS.some(t => changed($(`dev-${a}-${t}`)));
+  if (devLinked()) { if (any("roll") || any("pitch")) calls.push(axisCall("rp", "roll")); }
+  else { if (any("roll")) calls.push(axisCall("roll", "roll")); if (any("pitch")) calls.push(axisCall("pitch", "pitch")); }
+  if (any("yaw")) calls.push(axisCall("yaw", "yaw"));
+  if (changed($("dev-dlpf"))) calls.push("/dev/pid?dlpf=" + encodeURIComponent($("dev-dlpf").value.trim()));
+  if (!calls.length) return devSay("Nothing changed.");
+  dev.busy = true; devButtons();
+  try {
+    let d = null;
+    for (const c of calls) d = await devCall(c, "POST");
+    devFill(d, true);
+    devSay(dev.data.armed ? "Applied in flight." : "Applied. Not saved yet: use Save to flash to keep it after a reboot.", true);
+  } catch (e) { devSay((e && e.name !== "AbortError" && e.message) || "No reply from the controller: some changes may not have been applied.", false); }
+  finally { dev.busy = false; devButtons(); }
+}
+async function devPoll() {
+  clearTimeout(dev.timer);
+  if (!dev.on) return;
+  if (connected && !document.hidden && !dev.busy && !rebooting) {
+    try { devFill(await devCall("/dev/pid", "GET"), false); } catch (_) { /* shown by the connection indicator */ }
+  }
+  dev.timer = setTimeout(devPoll, 1000);
+}
+function devShow(on) {
+  dev.on = on;
+  $("dev-panel").hidden = !on;
+  $("dev-toggle").setAttribute("aria-pressed", String(on));
+  $("dev-toggle").textContent = on ? "Dev mode: on" : "Dev mode";
+  savePreference("dev", on ? "1" : "0");
+  if (on) devPoll(); else clearTimeout(dev.timer);
+}
+for (const el of devFields()) {
+  el.addEventListener("input", () => { el.classList.add("changed"); if (el.id.startsWith("dev-roll-")) devMirror(); });
+  el.addEventListener("keydown", e => { if (e.key === "Enter") devApply(); });
+}
+$("dev-linkrp").addEventListener("change", devMirror);
+$("dev-toggle").addEventListener("click", () => devShow(!dev.on));
+$("dev-apply").addEventListener("click", devApply);
+$("dev-ireset").addEventListener("click", () => devRun("/dev/ireset", "I terms cleared."));
+$("dev-level").addEventListener("click", () => {
+  if (window.confirm("Capture level now? The frame must be sitting on a level surface.")) devRun("/dev/level", "Level captured. Save to flash to keep it.");
+});
+$("dev-save").addEventListener("click", () => devRun("/dev/save", "Saved: these gains and trims are used from the next boot on."));
+$("dev-defaults").addEventListener("click", () => {
+  if (window.confirm("Restore the compiled-in gains and trims, and erase the saved copy?")) devRun("/dev/defaults", "Defaults restored.");
+});
+devShow(storedPreference("dev") === "1");
 
 // ---- Status loop: connection indicator, telemetry ages and module table (started last) ----
 (async function statusLoop() {

@@ -10,6 +10,7 @@
 #include "esp_system.h"   // esp_reset_reason()
 #include "esp_attr.h"     // RTC_NOINIT_ATTR
 #include "esp_timer.h"    // motor watchdog timer
+#include <Preferences.h>   // tuned PID gains / trims saved in flash (NVS)
 
 #include "flight_math.h"
 
@@ -87,12 +88,21 @@ struct MotorOutputs {
 // Output units are PWM counts (1 count ~ 0.98 us at 250 Hz / 12 bit).
 // kp: counts per degree of error, kd: counts per deg/s, ki: counts per deg*s.
 // dLpfHz: D-term gyro low-pass, 0 = off. Tune all of these live with the `pid` command.
-fm::PIDGains rollGains  = {1.6f, 1.0f, 0.35f, 0.0f};
-fm::PIDGains pitchGains = {1.6f, 1.0f, 0.35f, 0.0f};
+// These are the compiled-in DEFAULTS. Gains tuned from the web page's dev mode (or
+// `pid`) and saved with "Save to flash" / `pid save` replace them at boot.
+static const fm::PIDGains ROLL_DEFAULT  = {1.6f, 1.0f, 0.35f, 0.0f};
+static const fm::PIDGains PITCH_DEFAULT = {1.6f, 1.0f, 0.35f, 0.0f};
+static const fm::PIDGains YAW_DEFAULT   = {0.0f, 0.0f, 0.5f, 0.0f};
+fm::PIDGains rollGains  = ROLL_DEFAULT;
+fm::PIDGains pitchGains = PITCH_DEFAULT;
 // Yaw: rate damping only (kd on yaw rate, no heading hold). It resists spinning up
 // from motor torque mismatch. The old {kp 0.6, kd 0} was heading-hold with no damping,
 // which oscillates. Only active with ENABLE_YAW_CORRECTION 1 - check FL_PROP_CW first.
-fm::PIDGains yawGains   = {0.0f, 0.0f, 0.5f, 0.0f};
+fm::PIDGains yawGains   = YAW_DEFAULT;
+// Gains are changed by the web server's task and the serial task while the flight task
+// is using them: writers take this lock, and the flight task copies all three under it
+// once per loop, so it never runs on a half-updated set.
+static portMUX_TYPE gainsMux = portMUX_INITIALIZER_UNLOCKED;
 // Board-mount misalignment, degrees. Use the `level` command with the frame sitting
 // level to measure these, then paste the printed values here.
 #define ROLL_TRIM     0.0f
@@ -531,8 +541,8 @@ static void cmdLevel(int, char **) {
   // currentRoll/Pitch already have the old trim subtracted.
   rollTrim  += currentRoll;
   pitchTrim += currentPitch;
-  Serial.printf("Level captured. To make it permanent set:\n#define ROLL_TRIM  %.2ff\n#define PITCH_TRIM %.2ff\n",
-                rollTrim, pitchTrim);
+  Serial.printf("Level captured (roll %.2f, pitch %.2f). `pid save` keeps it across reboots,\n"
+                "or set #define ROLL_TRIM %.2ff / PITCH_TRIM %.2ff\n", rollTrim, pitchTrim, rollTrim, pitchTrim);
 }
 // The sensor is enabled once in setup(). Enabling/disabling it on every read raced
 // between the web task and the CLI task (one could disable it mid-read of the other).
@@ -541,6 +551,8 @@ static void cmdLevel(int, char **) {
 //   pid rp|roll|pitch|yaw kp|ki|kd <value>     (rp = roll and pitch together)
 //   pid dlpf <Hz>               D-term low-pass for roll and pitch (0 = off)
 //   pid ireset                  clear the I terms now (they also reset on every arm)
+//   pid save                    keep the current gains + level trims across reboots (disarmed only)
+//   pid defaults                back to the compiled-in values (and erase the saved copy)
 static void printGains() {
   auto pr = [](const char *n, const fm::PIDGains &g) {
     Serial.printf("  %-5s kp %.3f  ki %.3f  kd %.3f  dlpf %.0f Hz\n", n, g.kp, g.ki, g.kd, g.dLpfHz);
@@ -550,6 +562,16 @@ static void printGains() {
 }
 static void cmdPid(int argc, char **argv) {
   if (argc == 1) { printGains(); return; }
+  if (argc == 2 && strcasecmp(argv[1], "save") == 0) {
+    const char *err = devSave();
+    Serial.println(err ? err : "Gains and trims saved to flash (used from the next boot on)");
+    return;
+  }
+  if (argc == 2 && strcasecmp(argv[1], "defaults") == 0) {
+    devDefaults();
+    Serial.println("Compiled-in gains and trims restored (saved copy erased)");
+    printGains(); return;
+  }
   if (argc == 2 && strcasecmp(argv[1], "ireset") == 0) {
     // The flight task owns the integrators; a float store is atomic, so zeroing them
     // here is safe (worst case one loop pass integrates on the old value).
@@ -561,10 +583,12 @@ static void cmdPid(int argc, char **argv) {
   if (argc == 3 && strcasecmp(argv[1], "dlpf") == 0) {
     float hz = strtof(argv[2], &end);
     if (*end || hz < 0 || hz > 200) { Serial.println("dlpf must be 0..200 Hz"); return; }
+    taskENTER_CRITICAL(&gainsMux);
     rollGains.dLpfHz = pitchGains.dLpfHz = hz;
+    taskEXIT_CRITICAL(&gainsMux);
     printGains(); return;
   }
-  if (argc != 4) { Serial.println("usage: pid [rp|roll|pitch|yaw kp|ki|kd <value>] | pid dlpf <Hz> | pid ireset"); return; }
+  if (argc != 4) { Serial.println("usage: pid [rp|roll|pitch|yaw kp|ki|kd <value>] | pid dlpf <Hz> | pid ireset | pid save | pid defaults"); return; }
   float v = strtof(argv[3], &end);
   if (*end || v < 0 || v > 20) { Serial.println("value must be a number 0..20"); return; }
   fm::PIDGains *targets[2] = {nullptr, nullptr};
@@ -573,16 +597,134 @@ static void cmdPid(int argc, char **argv) {
   else if (strcasecmp(argv[1], "pitch") == 0) targets[0] = &pitchGains;
   else if (strcasecmp(argv[1], "yaw") == 0)   targets[0] = &yawGains;
   else { Serial.printf("unknown axis '%s'\n", argv[1]); return; }
+  if (strcasecmp(argv[2], "kp") && strcasecmp(argv[2], "ki") && strcasecmp(argv[2], "kd")) {
+    Serial.printf("unknown term '%s'\n", argv[2]); return;
+  }
+  taskENTER_CRITICAL(&gainsMux);
   for (auto *g : targets) {
     if (!g) continue;
     if      (strcasecmp(argv[2], "kp") == 0) g->kp = v;
     else if (strcasecmp(argv[2], "ki") == 0) g->ki = v;
-    else if (strcasecmp(argv[2], "kd") == 0) g->kd = v;
-    else { Serial.printf("unknown term '%s'\n", argv[2]); return; }
+    else                                     g->kd = v;
   }
+  taskEXIT_CRITICAL(&gainsMux);
   if (armed) Serial.println("(applied in flight)");
   printGains();
 }
+// ---------------- Dev mode: live PID tuning from the web page ----------------
+// Used by webapp.h (/dev/...) and the `pid save` / `pid defaults` commands.
+#define TUNE_MAGIC 0x50494431u   // "PID1": bump if the layout of TuneBlob changes
+struct TuneBlob { uint32_t magic; fm::PIDGains roll, pitch, yaw; float rollTrim, pitchTrim; };
+static bool tuneSaved = false;   // gains in use came from / match flash
+
+// All values come in as text from the page; a value outside its range is refused.
+static bool okGain(float v) { return isfinite(v) && v >= 0.0f && v <= 20.0f; }
+
+// axis: "roll", "pitch", "yaw" or "rp" (roll and pitch together). NaN = leave unchanged.
+const char *devSetGains(const char *axis, float kp, float ki, float kd) {
+  fm::PIDGains *t[2] = {nullptr, nullptr};
+  if      (!strcmp(axis, "rp"))    { t[0] = &rollGains; t[1] = &pitchGains; }
+  else if (!strcmp(axis, "roll"))  t[0] = &rollGains;
+  else if (!strcmp(axis, "pitch")) t[0] = &pitchGains;
+  else if (!strcmp(axis, "yaw"))   t[0] = &yawGains;
+  else return "axis must be roll, pitch, yaw or rp";
+  if ((!isnan(kp) && !okGain(kp)) || (!isnan(ki) && !okGain(ki)) || (!isnan(kd) && !okGain(kd)))
+    return "gains must be 0..20";
+  taskENTER_CRITICAL(&gainsMux);
+  for (auto *g : t) {
+    if (!g) continue;
+    if (!isnan(kp)) g->kp = kp;
+    if (!isnan(ki)) g->ki = ki;
+    if (!isnan(kd)) g->kd = kd;
+  }
+  taskEXIT_CRITICAL(&gainsMux);
+  tuneSaved = false;
+  logEvent("[tune] %s kp %.3f ki %.3f kd %.3f%s", axis, t[0]->kp, t[0]->ki, t[0]->kd, armed ? " (in flight)" : "");
+  return nullptr;
+}
+const char *devSetDlpf(float hz) {
+  if (!isfinite(hz) || hz < 0.0f || hz > 200.0f) return "D filter must be 0..200 Hz";
+  taskENTER_CRITICAL(&gainsMux);
+  rollGains.dLpfHz = pitchGains.dLpfHz = hz;
+  taskEXIT_CRITICAL(&gainsMux);
+  tuneSaved = false;
+  return nullptr;
+}
+void devIReset() { rollState.integral = pitchState.integral = yawState.integral = 0; }
+const char *devLevel() {
+  if (armed) return "Disarm first";
+  if (!imuOk || micros() - imuLastUs > IMU_TIMEOUT_US) return "IMU not reporting";
+  rollTrim  += currentRoll;    // currentRoll/Pitch already have the old trim subtracted
+  pitchTrim += currentPitch;
+  tuneSaved = false;
+  logEvent("[tune] level captured: trim roll %.2f pitch %.2f", rollTrim, pitchTrim);
+  return nullptr;
+}
+// Writing flash stalls the CPU caches for a few ms, so only while disarmed.
+const char *devSave() {
+  if (armed) return "Disarm before saving (writing flash pauses the CPU briefly)";
+  TuneBlob b;
+  b.magic = TUNE_MAGIC;
+  taskENTER_CRITICAL(&gainsMux);
+  b.roll = rollGains; b.pitch = pitchGains; b.yaw = yawGains;
+  taskEXIT_CRITICAL(&gainsMux);
+  b.rollTrim = rollTrim; b.pitchTrim = pitchTrim;
+  Preferences p;
+  if (!p.begin("tune", false)) return "Couldn't open flash storage";
+  bool ok = p.putBytes("v1", &b, sizeof b) == sizeof b;
+  p.end();
+  if (!ok) return "Saving to flash failed";
+  tuneSaved = true;
+  logEvent("[tune] gains and trims saved to flash");
+  return nullptr;
+}
+void devDefaults() {
+  taskENTER_CRITICAL(&gainsMux);
+  rollGains = ROLL_DEFAULT; pitchGains = PITCH_DEFAULT; yawGains = YAW_DEFAULT;
+  taskEXIT_CRITICAL(&gainsMux);
+  rollTrim = ROLL_TRIM; pitchTrim = PITCH_TRIM;
+  if (!armed) {   // erase the saved copy too (flash write: disarmed only)
+    Preferences p;
+    if (p.begin("tune", false)) { p.remove("v1"); p.end(); }
+  }
+  tuneSaved = false;
+  logEvent("[tune] compiled-in defaults restored");
+}
+// Boot: use the saved gains/trims if there are any (called before the flight task starts).
+static void loadTune() {
+  Preferences p;
+  if (!p.begin("tune", true)) return;
+  TuneBlob b;
+  size_t n = p.getBytesLength("v1") == sizeof b ? p.getBytes("v1", &b, sizeof b) : 0;
+  p.end();
+  if (n != sizeof b || b.magic != TUNE_MAGIC) return;
+  const fm::PIDGains *g[3] = {&b.roll, &b.pitch, &b.yaw};
+  for (auto *x : g)
+    if (!okGain(x->kp) || !okGain(x->ki) || !okGain(x->kd) || !isfinite(x->dLpfHz) || x->dLpfHz < 0 || x->dLpfHz > 200) return;
+  if (!isfinite(b.rollTrim) || !isfinite(b.pitchTrim) || fabsf(b.rollTrim) > 30 || fabsf(b.pitchTrim) > 30) return;
+  rollGains = b.roll; pitchGains = b.pitch; yawGains = b.yaw;
+  rollTrim = b.rollTrim; pitchTrim = b.pitchTrim;
+  tuneSaved = true;
+  Serial.printf("[tune] using saved gains: roll kp %.2f ki %.2f kd %.2f, trims %.2f / %.2f\n",
+                rollGains.kp, rollGains.ki, rollGains.kd, rollTrim, pitchTrim);
+}
+// One line of JSON for the page (single line: it is a plain HTTP reply, but keep it tidy).
+int devPidJson(char *out, size_t len) {
+  fm::PIDGains r, pi, y;
+  taskENTER_CRITICAL(&gainsMux);
+  r = rollGains; pi = pitchGains; y = yawGains;
+  taskEXIT_CRITICAL(&gainsMux);
+  return snprintf(out, len,
+    "{\"roll\":{\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f},\"pitch\":{\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f},"
+    "\"yaw\":{\"kp\":%.3f,\"ki\":%.3f,\"kd\":%.3f},\"dlpf\":%.1f,\"trim\":{\"roll\":%.2f,\"pitch\":%.2f},"
+    "\"i_us\":{\"roll\":%.1f,\"pitch\":%.1f,\"yaw\":%.1f},\"att\":{\"roll\":%.2f,\"pitch\":%.2f},"
+    "\"yawOn\":%s,\"saved\":%s,\"armed\":%s}",
+    r.kp, r.ki, r.kd, pi.kp, pi.ki, pi.kd, y.kp, y.ki, y.kd, r.dLpfHz, rollTrim, pitchTrim,
+    COUNTS_TO_US(r.ki * rollState.integral), COUNTS_TO_US(pi.ki * pitchState.integral), COUNTS_TO_US(y.ki * yawState.integral),
+    (float)currentRoll, (float)currentPitch,
+    ENABLE_YAW_CORRECTION ? "true" : "false", tuneSaved ? "true" : "false", armed ? "true" : "false");
+}
+
 static int getTemp() {
   float tsens_out = 0;
   if (!temp_handle || temperature_sensor_get_celsius(temp_handle, &tsens_out) != ESP_OK) return 0;
@@ -604,9 +746,14 @@ fm::Mix computeMotorOutputs(float desiredX, float desiredY, float baseThrottle,
   float errorPitch = targetPitch - currentPitch;
   float errorYaw   = fm::wrap180(yawHold - currentYaw);
 
-  float rollOut  = ENABLE_ROLL_CORRECTION  ? fm::pidUpdate(errorRoll,  gyroRollRate,  dt, integrate, rollGains,  rollState)  : 0;
-  float pitchOut = ENABLE_PITCH_CORRECTION ? fm::pidUpdate(errorPitch, gyroPitchRate, dt, integrate, pitchGains, pitchState) : 0;
-  float yawOut   = ENABLE_YAW_CORRECTION   ? fm::pidUpdate(errorYaw,   gyroYawRate,   dt, integrate, yawGains,   yawState)   : 0;
+  fm::PIDGains rg, pg, yg;   // one consistent set per loop (see gainsMux)
+  taskENTER_CRITICAL(&gainsMux);
+  rg = rollGains; pg = pitchGains; yg = yawGains;
+  taskEXIT_CRITICAL(&gainsMux);
+
+  float rollOut  = ENABLE_ROLL_CORRECTION  ? fm::pidUpdate(errorRoll,  gyroRollRate,  dt, integrate, rg, rollState)  : 0;
+  float pitchOut = ENABLE_PITCH_CORRECTION ? fm::pidUpdate(errorPitch, gyroPitchRate, dt, integrate, pg, pitchState) : 0;
+  float yawOut   = ENABLE_YAW_CORRECTION   ? fm::pidUpdate(errorYaw,   gyroYawRate,   dt, integrate, yg, yawState)   : 0;
 
   return fm::mixQuadX(baseThrottle, rollOut, pitchOut, yawOut, FL_PROP_CW,
                       ARMED_IDLE_PWM, MAX_PWM);
@@ -878,6 +1025,7 @@ void setup() {
   setStage(STAGE_ESC);
   setupESC();     // ESC signal first, so the ESCs see a valid pulse as early as possible
   startMotorWatchdog();
+  loadTune();      // saved PID gains / level trims, if any (before the flight task starts)
   if (temperature_sensor_install(&temp_sensor_config, &temp_handle) == ESP_OK)
     temperature_sensor_enable(temp_handle);
   else temp_handle = NULL;
