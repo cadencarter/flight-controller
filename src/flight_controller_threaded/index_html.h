@@ -56,8 +56,8 @@ const char PAGE[] PROGMEM = R"rawliteral(
 :root[data-layout="phone"] .vision-body{grid-template-columns:1fr}
 @media(max-width:680px){:root:not([data-layout="laptop"]) .vision-body{grid-template-columns:1fr}}
 /* ---- Environment panel + module status table ---- */
-.env-text{margin:22px 0 14px;min-height:150px;max-height:260px;overflow:auto;padding:14px 16px;background:var(--surface);border:1px solid var(--line);border-radius:10px;font:13px/1.6 Consolas,Monaco,monospace;white-space:pre-wrap;word-break:break-word;transition:opacity .2s}
-.env-text.stale{opacity:.5}
+.env-list{margin:22px 0 14px;transition:opacity .2s}.env-list.stale{opacity:.5}.env-list li.env-head{display:block;margin-top:6px;padding:0;background:none;border:0;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.light-sync{display:block;margin-top:12px;font-size:12px;color:var(--muted)}.light-sync select{display:block;width:100%;margin-top:6px;padding:10px 12px;border-radius:8px;background:var(--surface);color:var(--ink);border:1px solid var(--edge);font:inherit;font-size:13px}
 .empty-note{min-height:150px;display:grid;place-content:center;gap:4px;margin:22px 0 4px;text-align:center}.empty-note b{font-size:18px;font-weight:500}
 .modules{border-top:1px solid var(--line);padding:20px 0 22px}.modules h3{margin:0 0 12px;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
 .modules .table-wrap{margin-top:0}.modules table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}.modules th,.modules td{padding:8px 12px;text-align:left;white-space:nowrap}.modules thead th{background:var(--surface);color:var(--muted);font-weight:600;font-size:11px}.modules tbody tr+tr td{border-top:1px solid var(--line)}.modules tr.empty td{color:var(--muted)}
@@ -80,8 +80,8 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <div class="grid" id="grid">
 <section class="panel half" id="light-panel" aria-labelledby="light-title" hidden>
 <div class="panel-head"><div><p class="eyebrow">Attachment</p><h2 id="light-title">Lighting control</h2></div><span id="light-port" class="number"></span></div>
-<div class="visual"><div id="lamp" class="lamp" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M11 22c0-5-5-5-5-12a10 10 0 0 1 20 0c0 7-5 7-5 12zM12 26h8M14 30h4M12 22v-8m8 8v-8m-8 0 4 3 4-3" transform="translate(0 1) scale(1 .9)"/></svg></div><div><div class="state-label">Light state</div><div id="state" class="state-value" aria-live="polite">Unknown</div><div class="state-note">Updates when toggled from this console</div></div></div>
-<button id="btn" class="primary" disabled>Toggle light</button><p id="msg" class="msg" role="status"></p>
+<div class="visual"><div id="lamp" class="lamp" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M11 22c0-5-5-5-5-12a10 10 0 0 1 20 0c0 7-5 7-5 12zM12 26h8M14 30h4M12 22v-8m8 8v-8m-8 0 4 3 4-3" transform="translate(0 1) scale(1 .9)"/></svg></div><div><div class="state-label">Light state</div><div id="state" class="state-value" aria-live="polite">Unknown</div><div class="state-note">Counted by the controller · after 6 s idle the next press turns it off</div></div></div>
+<button id="btn" class="primary" disabled>Next light mode</button><label class="light-sync">Lamp doesn’t match? Choose what it’s really showing:<select id="light-sync" disabled><option value="">Choose…</option><option value="0">Off</option><option value="1">Spotlight</option><option value="2">Floodlight</option><option value="3">Ultra Bright</option><option value="4">Red Light</option><option value="5">Flashing Red Light</option></select></label><p id="msg" class="msg" role="status"></p>
 </section>
 <section class="panel half" id="esc-panel" aria-labelledby="esc-title">
 <div class="panel-head"><div><p class="eyebrow">Flight system</p><h2 id="esc-title">ESC control</h2></div></div>
@@ -89,8 +89,8 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <p class="esc-note">Arming enables motor output.</p><p id="esc-msg" class="msg" role="status"></p>
 </section>
 <section class="panel half" id="env-panel" aria-labelledby="env-title" hidden>
-<div class="panel-head"><div><p class="eyebrow">Attachment · <span id="env-addr"></span></p><h2 id="env-title">Environment sensor</h2></div><span id="env-port" class="number"></span></div>
-<pre id="env-text" class="env-text stale" aria-live="polite">Waiting for data…</pre>
+<div class="panel-head"><div><p class="eyebrow">Attachment · <span id="env-addr"></span></p><h2 id="env-title">GPS &amp; environment</h2></div><span id="env-port" class="number"></span></div>
+<ul id="env-list" class="vision-list env-list stale"><li>Waiting for data…</li></ul>
 <p id="env-meta" class="hint mono">Last update: —</p>
 </section>
 <section class="panel half" id="no-attach" aria-labelledby="no-attach-title">
@@ -221,6 +221,7 @@ async function alive() {
 }
 function controls() {
   $("btn").disabled = !connected || lightBusy || rebooting;
+  $("light-sync").disabled = !connected || lightBusy || rebooting;
   $("esc").disabled = !connected || rebooting;
   $("reboot").disabled = !connected || rebooting;
 }
@@ -242,19 +243,48 @@ function setEsc(on) {
   $("esc-state").textContent = on ? "Armed" : "Disarmed";
   controls();
 }
-function showLight(text) {
-  const on = text.trim().toUpperCase() === "ON";
-  $("lamp").classList.toggle("on", on);
-  $("state").textContent = on ? "On" : "Off";
+// The controller counts the lamp's button presses (it can't read the lamp), so these are
+// its idea of the mode. Same order as the lamp's own button.
+const LIGHT_STATES = ["Off", "Spotlight", "Floodlight", "Ultra Bright", "Red Light", "Flashing Red Light"];
+function showLight(text) {   // mode number 0-5 from the controller; false if it isn't one
+  const level = parseInt(String(text).trim(), 10);
+  if (!(level >= 0 && level < LIGHT_STATES.length)) return false;
+  $("lamp").classList.toggle("on", level > 0);
+  $("state").textContent = LIGHT_STATES[level];
+  return true;
+}
+async function syncLight() {   // ask the controller which mode it thinks the lamp is in
+  try { return showLight(await request("/acc/light/state", 4000)); } catch (_) { return false; }
 }
 $("btn").addEventListener("click", async () => {
   if (lightBusy || rebooting) return;
   lightBusy = true; controls(); $("msg").textContent = "";
   $("btn").setAttribute("aria-busy", "true");
-  try { showLight(await request("/acc/light/toggle")); }
-  catch (_) { $("state").textContent = "Unknown"; $("lamp").classList.remove("on"); $("msg").textContent = "Light change unconfirmed. Check the light before retrying."; }
+  try {
+    if (!showLight(await request("/acc/light/toggle", 4000))) throw new Error("bad reply");
+  } catch (e) {
+    const why = String(e && e.message || "");
+    if (/no light attached/i.test(why)) $("msg").textContent = "The controller doesn’t see the light plugged in, so it didn’t press the button.";
+    else if (/too many/i.test(why)) $("msg").textContent = "Presses are still running. Wait a moment and try again.";
+    else {
+      // The press may still have happened, so never resend it: ask what the controller now thinks.
+      $("msg").textContent = "No reply from the controller. Checking the light’s state…";
+      $("msg").textContent = (await syncLight()) ? "The reply got lost; this is the controller’s current light mode."
+                                                 : "Light change unconfirmed. Check the light before retrying.";
+    }
+  }
   finally { lightBusy = false; $("btn").removeAttribute("aria-busy"); controls(); }
 });
+// Corrects the controller's idea of the lamp's mode without pressing the button.
+$("light-sync").addEventListener("change", async () => {
+  const sel = $("light-sync");
+  if (sel.value === "" || lightBusy) return;
+  lightBusy = true; controls();
+  try { $("msg").textContent = showLight(await request("/acc/light/sync?mode=" + sel.value, 4000)) ? "" : "The controller couldn’t update the light mode."; }
+  catch (_) { $("msg").textContent = "The controller couldn’t update the light mode."; }
+  finally { sel.value = ""; lightBusy = false; controls(); }
+});
+onStream("lightMode", e => { noteAlive(); if (!lightBusy) showLight(e.data); });   // presses from another phone, plug-in resets
 $("esc").addEventListener("click", async () => {
   if (escBusy || rebooting) return;
   const want = !armState;
@@ -570,7 +600,7 @@ const MODULES = {
   LIGHT:         {label: "Light module",         ip: null,           health: null},
   GROVE_AI:      {label: "Grove AI module",      ip: "192.168.4.10", health: "grove",    frameGapMs: 150},
   PORTENTA_AI:   {label: "Portenta AI module",   ip: "192.168.4.11", health: "portenta", frameGapMs: 0},
-  ENVIRONMENTAL: {label: "Environmental module", ip: "192.168.4.20", health: "env"},
+  ENVIRONMENTAL: {label: "GPS + environment",    ip: "Wi-Fi",        health: "env"},   // ip: filled in from its readings
 };
 const AI_KEYS = ["GROVE_AI", "PORTENTA_AI"];
 const VISION_PATH = "/vision/img";          // JPEG of the latest frame, served by each AI module
@@ -579,13 +609,12 @@ const VISION_RETRY_MS = 1500;               // wait after a failed frame
 const VISION_TIMEOUT_MS = 4000;             // give up on a frame after this long
 const VISION_STALE_MS = 3000;               // no frame for this long = stream stalled
 const AI_DELTA_FRESH_MS = 3000;             // show the target offset while it is newer than this
-const ENV_PATH = "/env/data";               // plain-text reading, served by the environmental module
-const ENV_POLL_MS = 2000, ENV_STALE_MS = 6000;
+const ENV_STALE_MS = 10000;                 // the module sends a reading every 3 s (relayed by the controller)
 const MODULE_TIMEOUT_MS = 15000;            // same limit the controller uses
 
 const att = {ports: ["NONE", "NONE"], got: false};   // index 0 = port 1, index 1 = port 2
 const health = {grove: null, portenta: null, env: null};   // {state, ageMs, at} from the controller's status events
-const aiDelta = {dx: 0, dy: 0, w: 0, h: 0, at: 0};
+const aiDelta = {dx: 0, dy: 0, w: 0, h: 0, conf: -1, cls: -1, at: 0};
 
 const hasModule = type => att.ports.includes(type);
 function portLabel(type) {
@@ -671,6 +700,8 @@ function visionList(v) {
   if (deltaFresh()) {
     rows.push(["#ff5252", "Target offset", `Δx ${signed(Math.round(aiDelta.dx))}  Δy ${signed(Math.round(aiDelta.dy))}`]);
     if (aiDelta.w > 0 && aiDelta.h > 0) rows.push(["#ff5252", "Box size", `${Math.round(aiDelta.w)}×${Math.round(aiDelta.h)} px`]);
+    if (aiDelta.cls >= 0 || aiDelta.conf >= 0)   // class 0 = person in the current Grove model
+      rows.push(["#ff5252", "Detection", (aiDelta.cls < 0 ? "Object" : aiDelta.cls === 0 ? "Person" : "Class " + aiDelta.cls) + (aiDelta.conf >= 0 ? ` \u00b7 ${Math.round(aiDelta.conf)} %` : "")]);
   } else rows.push(["", "No target data", ""]);
   rows.push(["", "Address", v.mod.ip]);
   v.list.replaceChildren(...rows.map(([c, a, b]) => {
@@ -704,22 +735,48 @@ function visionStop(v) {
   v.view.classList.add("stale"); visionIdle(v);
 }
 
-// -- Environment panel: polls the sensor's text endpoint --
-const env = {running: false, timer: 0, text: "", at: 0, ok: false};
-function envStart() { if (env.running) return; env.running = true; envPoll(); }
-function envStop() { env.running = false; clearTimeout(env.timer); env.ok = false; env.at = 0; env.text = ""; $("env-text").textContent = "Waiting for data…"; }
-async function envPoll() {
-  if (!env.running) return;
-  if (!document.hidden && !rebooting) {
-    try {
-      env.text = await request("http://" + MODULES.ENVIRONMENTAL.ip + ENV_PATH, 2500);
-      env.at = performance.now(); env.ok = true;
-      $("env-text").textContent = env.text.trim() || "(empty reading)";
-    } catch (_) { env.ok = false; }
-    tickAttachments();
-  }
-  if (env.running) env.timer = setTimeout(envPoll, ENV_POLL_MS);
+// -- GPS + environment panel --
+// The module (its own ESP32-C3 on this Wi-Fi) sends a JSON reading every 3 s to the
+// controller by UDP; the controller relays it here as an "envData" event, adding "from".
+const env = {d: null, at: 0};
+const fmtN = (v, digits, unit) => v == null ? "–" : Number(v).toFixed(digits) + unit;
+const compass = deg => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(deg / 45) % 8];
+function iaqColour(iaq) { return iaq <= 100 ? "#3fcf8e" : iaq <= 150 ? "#e0b400" : iaq <= 250 ? "#f08a3c" : "#ff5252"; }
+function renderEnv() {
+  const d = env.d, list = $("env-list");
+  if (!d) { list.replaceChildren(Object.assign(document.createElement("li"), {textContent: "Waiting for data…"})); return; }
+  const out = [];
+  const head = t => { const h = document.createElement("li"); h.className = "env-head"; h.textContent = t; out.push(h); };
+  const row = (label, value, colour) => {
+    const li = document.createElement("li"), sp = document.createElement("span");
+    if (colour) li.style.setProperty("--c", colour);
+    li.append(label); sp.textContent = value; li.append(sp); out.push(li);
+  };
+  head("Air quality");
+  row("IAQ", d.iaq == null ? (d.iaq_rating || "–") : Math.round(d.iaq) + " · " + d.iaq_rating, d.iaq == null ? "" : iaqColour(d.iaq));
+  row("Temperature", fmtN(d.temp_c, 1, " °C"));
+  row("Humidity", fmtN(d.humidity_pct, 1, " %"));
+  row("Pressure", fmtN(d.pressure_hpa, 1, " hPa"));
+  row("Gas resistance", fmtN(d.gas_kohm, 1, " kΩ"));
+  head("GPS");
+  row("Fix", d.fix ? "Locked" : "Searching…", d.fix ? "" : "#e0b400");
+  row("Position", d.fix && d.lat != null ? d.lat.toFixed(6) + ", " + d.lon.toFixed(6) : "–");
+  row("Altitude", fmtN(d.alt_m, 1, " m"));
+  row("Speed", fmtN(d.speed_kmh, 1, " km/h"));
+  row("Course", d.course_deg == null ? "–" : Math.round(d.course_deg) + "° " + compass(d.course_deg));
+  row("Satellites", d.sats == null ? "–" : String(d.sats));
+  row("HDOP", fmtN(d.hdop, 1, ""));
+  row("UTC", d.utc ? d.utc.replace("T", " ").replace("Z", "") : "–");
+  if (d.error) row("Module", d.error, "#ff5252");
+  list.replaceChildren(...out);
 }
+onStream("envData", e => {
+  noteAlive();
+  let d; try { d = JSON.parse(e.data); } catch (_) { return; }
+  env.d = d; env.at = performance.now();
+  if (d.from) { MODULES.ENVIRONMENTAL.ip = d.from; $("env-addr").textContent = d.from; }
+  renderEnv(); tickAttachments();
+});
 
 // -- Show or hide panels from the installed attachments --
 function balanceGrid() {   // keep the two-column grid tidy: a lone half-width panel on the last row spans the full width
@@ -728,14 +785,15 @@ function balanceGrid() {   // keep the two-column grid tidy: a lone half-width p
   if (halves.length % 2) halves[halves.length - 1].classList.add("wide");
 }
 function applyAttachments() {
+  const lightWas = !$("light-panel").hidden;
   $("light-panel").hidden = !hasModule("LIGHT");
+  if (!lightWas && hasModule("LIGHT")) syncLight();   // just plugged in (or page just opened)
   $("light-port").textContent = portLabel("LIGHT");
 
   const envOn = hasModule("ENVIRONMENTAL");
   $("env-panel").hidden = !envOn;
   $("env-port").textContent = portLabel("ENVIRONMENTAL");
   $("env-addr").textContent = MODULES.ENVIRONMENTAL.ip;
-  envOn ? envStart() : envStop();
 
   for (const key of AI_KEYS) {
     const v = visionPanels[key], on = hasModule(key);
@@ -776,9 +834,9 @@ function tickAttachments() {
   const now = performance.now();
   renderModules();
   if (!$("env-panel").hidden) {
-    const fresh = env.ok && now - env.at < ENV_STALE_MS;
-    $("env-text").classList.toggle("stale", !fresh);
-    $("env-meta").textContent = !env.at ? "Last update: —" : fresh ? "Updated " + fmtAge(now - env.at) : "Sensor unreachable · last update " + fmtAge(now - env.at);
+    const fresh = env.at && now - env.at < ENV_STALE_MS;
+    $("env-list").classList.toggle("stale", !fresh);
+    $("env-meta").textContent = !env.at ? "Last update: —" : fresh ? "Updated " + fmtAge(now - env.at) : "No reading from the module · last update " + fmtAge(now - env.at);
   }
   for (const v of Object.values(visionPanels)) {
     if (v.el.hidden) continue;
@@ -822,6 +880,8 @@ onStream("aiData", e => {   // "dx: 1.5, dy: -0.8" or "dx: 1.5, dy: -0.8, w: 40,
     aiDelta.dx = Number(m[1]); aiDelta.dy = Number(m[2]); aiDelta.at = performance.now();
     const bw = /\bw\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(e.data), bh = /\bh\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(e.data);   // optional box size
     aiDelta.w = bw ? Number(bw[1]) : 0; aiDelta.h = bh ? Number(bh[1]) : 0;
+    const cf = /\bconf\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(e.data), cl = /\bcls\s*[:=]\s*(\d+)/i.exec(e.data);   // optional detection details
+    aiDelta.conf = cf ? Number(cf[1]) : -1; aiDelta.cls = cl ? Number(cl[1]) : -1;
     for (const v of Object.values(visionPanels)) if (!v.el.hidden && v.img) visionDraw(v, v.img);   // move the marker now, not at the next frame
   }
 });

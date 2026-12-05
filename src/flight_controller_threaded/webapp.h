@@ -4,6 +4,7 @@
 #include <esp_wifi.h>
 #include <AsyncTCP.h>             // by ESP32Async
 #include <ESPAsyncWebServer.h>    // by ESP32Async
+#include <WiFiUdp.h>
 #include <string.h>
 
 //#include "commands.h"
@@ -45,7 +46,6 @@ static char *lines[SYSMON_MAX_LINES];
 #define ATTACHMENT_2        5
 #define ATTACHMENT_2_SENSE  4
 volatile uint8_t togglePin = 0;   // set from attachment detection (see updateTogglePin)
-bool ledState = false;
 
 #define ATTACH_TOLERANCE   100   // +/- ADC counts around each signature
 #define ATTACH_SCAN_MS     500   // how often the loop rescans the attachments
@@ -214,19 +214,173 @@ const char *lastArmRefusal();
 void logEvent(const char *fmt, ...);
 static int getTemp();
 
-// new below
-#define PRESS_MS 150 // try 100-300 if the lamp doesn't respond
+// ---------------- Light attachment (USB-C) ----------------
+// Ported from the hub's light state machine (cadencarter/Projects, AttachmentWebpageTest).
+// The lamp has one button that steps through its modes in this order, back to Off after
+// the last one (the page uses the same order):
+//   0 Off, 1 Spotlight, 2 Floodlight, 3 Ultra Bright, 4 Red Light, 5 Flashing Red
+// The controller can't read the lamp's mode, so it counts button presses. The count
+// starts at 0 (Off) each time the light is plugged in (or moves port).
+//
+// If the lamp is on and the button hasn't been pressed for 6 seconds, the next press
+// turns it Off instead of moving to the next mode. When the lamp is Off, a press always
+// turns it on to Spotlight, however long it has been.
+//
+// The lamp ignores the very first press after it is plugged in, so that first click
+// sends two presses: a wake-up press, then after WAKE_GAP_MS the press that turns it on
+// (far enough apart that the lamp doesn't see a double-click). Later clicks send one.
+//
+// Presses are queued and run from the web task's loop (updatePress), so the request is
+// answered straight away. The old handler held the pin with delay() inside the request,
+// which stalled the async web server. The queue is shared between the server's network
+// task (handleToggle) and the web task (updatePress), hence the spinlock.
+#define LIGHT_MODES         6
+#define LIGHT_TIMEOUT_MS    6000UL  // lamp on + no press for this long: next press = Off
+#define PRESS_MS            300     // how long the toggle pin is held HIGH for each press
+#define PRESS_GAP_MS        150     // pause between queued presses
+#define WAKE_GAP_MS         1000    // pause between the wake-up press and the real one
+#define MAX_QUEUED_PRESSES  8
 
+struct QueuedPress { uint16_t gapBeforeMs; bool wake; };
+static portMUX_TYPE lightMux = portMUX_INITIALIZER_UNLOCKED;
+static QueuedPress pressQueue[MAX_QUEUED_PRESSES];
+static int      pendingPresses = 0;
+static bool     pressing = false;
+static uint32_t pressStateAt = 0;          // when the current press (or gap) started
+static uint8_t  pressPin = 0;              // pin held HIGH by the current press (web task only)
+static int      lightMode = 0;
+static uint32_t lastLightPress = 0;        // millis() of the lamp's last real press (or plug-in)
+static bool     firstPressSincePlugIn = true;
+static volatile bool lightModeDirty = false;   // push the new mode to the page
+
+static int currentLightMode() {
+  taskENTER_CRITICAL(&lightMux); int m = lightMode; taskEXIT_CRITICAL(&lightMux);
+  return m;
+}
+static bool lightPressBusy() {
+  taskENTER_CRITICAL(&lightMux); bool b = pressing || pendingPresses > 0; taskEXIT_CRITICAL(&lightMux);
+  return b;
+}
+// Light plugged in, moved port or unplugged: drop queued presses, the lamp starts Off.
+static void lightReset() {
+  taskENTER_CRITICAL(&lightMux);
+  lightMode = 0;
+  lastLightPress = millis();
+  firstPressSincePlugIn = true;
+  pendingPresses = 0;
+  taskEXIT_CRITICAL(&lightMux);
+  lightModeDirty = true;
+}
+
+// Web task, every loop: starts the next queued press, and ends it after PRESS_MS.
+static void updatePress() {
+  uint32_t now = millis();
+  uint8_t pin = togglePin;
+  bool start = false, end = false, wake = false;
+  taskENTER_CRITICAL(&lightMux);
+  if (pressing) {
+    if (now - pressStateAt >= PRESS_MS) { pressing = false; pressStateAt = now; end = true; }
+  } else if (pendingPresses > 0 && pin && now - pressStateAt >= pressQueue[0].gapBeforeMs) {
+    wake = pressQueue[0].wake;
+    for (int i = 1; i < pendingPresses; i++) pressQueue[i - 1] = pressQueue[i];
+    pendingPresses--;
+    lastLightPress = now;   // the lamp's 6-second timer starts from its real last press
+    pressing = true; pressStateAt = now;
+    start = true;
+  }
+  taskEXIT_CRITICAL(&lightMux);
+  if (end && pressPin) { digitalWrite(pressPin, LOW); pressPin = 0; }
+  if (start) {
+    pressPin = pin;
+    digitalWrite(pin, HIGH);
+    if (wake) logEvent("[light] wake-up press (lamp ignores the first press after plug-in)");
+  }
+}
+
+// GET /acc/light/toggle -> new mode number (0-5)
 void handleToggle(AsyncWebServerRequest *request){
-  if(!togglePin){
-    request->send(500, "text/plain", "No toggle pin configured");
+  if (!togglePin) { request->send(409, "text/plain", "No light attached"); return; }
+  bool full = false;
+  taskENTER_CRITICAL(&lightMux);
+  if (pendingPresses > MAX_QUEUED_PRESSES - 2) {
+    full = true;
+  } else {
+    // Idle: nothing queued or running, and 6 s or more since the lamp's last press.
+    bool idle = pendingPresses == 0 && !pressing && millis() - lastLightPress >= LIGHT_TIMEOUT_MS;
+    if (firstPressSincePlugIn && lightMode == 0) {
+      pressQueue[pendingPresses++] = {0, true};             // wake-up press, ignored by the lamp
+      pressQueue[pendingPresses++] = {WAKE_GAP_MS, false};  // turns it on to Spotlight
+      firstPressSincePlugIn = false;
+    } else {
+      pressQueue[pendingPresses++] = {PRESS_GAP_MS, false};
+    }
+    // Lamp on and idle for 6 s: this press turns it Off. From Off it always goes to Spotlight.
+    lightMode = (lightMode != 0 && idle) ? 0 : (lightMode + 1) % LIGHT_MODES;
+    lastLightPress = millis();   // updated again when the press really happens
+  }
+  int mode = lightMode;
+  taskEXIT_CRITICAL(&lightMux);
+  if (full) { request->send(503, "text/plain", "Too many presses waiting"); return; }
+  lightModeDirty = true;
+  char buf[4]; snprintf(buf, sizeof buf, "%d", mode);
+  request->send(200, "text/plain", buf);
+}
+
+// GET /acc/light/state -> mode number the controller thinks the lamp is in
+void handleLightState(AsyncWebServerRequest *request){
+  char buf[4]; snprintf(buf, sizeof buf, "%d", currentLightMode());
+  request->send(200, "text/plain", buf);
+}
+
+// GET /acc/light/sync?mode=N: the lamp missed a press and the page is out of step. Tells
+// the controller which mode the lamp is really in, without pressing the button.
+void handleLightSync(AsyncWebServerRequest *request){
+  int mode = request->hasParam("mode") ? request->getParam("mode")->value().toInt() : -1;
+  if (!request->hasParam("mode") || mode < 0 || mode >= LIGHT_MODES) {
+    request->send(400, "text/plain", "mode must be 0-5");
     return;
   }
-  digitalWrite(togglePin, HIGH);
-  delay(PRESS_MS);
-  digitalWrite(togglePin, LOW);
-  ledState = !ledState;
-  request->send(200, "text/plain", ledState ? "ON" : "OFF");
+  taskENTER_CRITICAL(&lightMux); lightMode = mode; taskEXIT_CRITICAL(&lightMux);
+  lightModeDirty = true;
+  char buf[4]; snprintf(buf, sizeof buf, "%d", mode);
+  request->send(200, "text/plain", buf);
+}
+
+// ---------------- GPS + environment attachment (Wi-Fi) ----------------
+// Its own ESP32-C3 joins this AP and sends one JSON reading every 3 s by UDP to the AP's
+// address (cadencarter/Projects, Attachment_GPSandEnviro). Each reading also counts as
+// its health ping, and is forwarded to the page as an "envData" event, with the
+// sender's address added as "from".
+#define ENV_UDP_PORT 12345   // must match RECEIVER_PORT in Attachment_GPSandEnviro
+static WiFiUDP envUdp;
+static bool envUdpOn = false;
+static char envPacket[700];
+static char envEvent[740];
+static uint32_t envPackets = 0, envRejected = 0;
+
+static void receiveEnv() {
+  if (!envUdpOn) return;
+  for (int n = 0; n < 4; n++) {   // a few per loop at most
+    int len = envUdp.parsePacket();
+    if (len <= 0) return;
+    IPAddress from = envUdp.remoteIP();
+    len = envUdp.read((uint8_t *)envPacket, sizeof envPacket - 1);
+    if (len <= 0) continue;
+    envPacket[len] = '\0';
+    while (len && (envPacket[len - 1] == '\n' || envPacket[len - 1] == '\r' || envPacket[len - 1] == ' '))
+      envPacket[--len] = '\0';
+    // Only JSON objects; a too-long packet is cut off and has no closing brace.
+    if (len < 3 || envPacket[0] != '{' || envPacket[len - 1] != '}') { envRejected++; continue; }
+    for (int i = 0; i < len; i++) if (envPacket[i] == '\n' || envPacket[i] == '\r') envPacket[i] = ' ';
+    envPackets++;
+    modHealth[HM_ENV].lastSeen = millis();
+    modHealth[HM_ENV].everSeen = true;
+    if (events.count() > 0) {
+      snprintf(envEvent, sizeof envEvent, "{\"from\":\"%u.%u.%u.%u\",%s",
+               from[0], from[1], from[2], from[3], envPacket + 1);
+      events.send(envEvent, "envData", millis());
+    }
+  }
 }
 
 // Health endpoints. Optional ?port=1 / ?port=2 tells us which port the module is plugged into.
@@ -291,8 +445,19 @@ static void updateTogglePin() {
                : attachments[1] == ATT_LIGHT ? ATTACHMENT_2 : 0;
   if (want && pinReserved(want)) want = 0;   // never drive a pin the IMU/motors use
   if (want == togglePin) return;
+  if (togglePin) digitalWrite(togglePin, LOW);   // never leave the old port mid-press
   if (want) { pinMode(want, OUTPUT); digitalWrite(want, LOW); }
   togglePin = want;
+  pressPin = 0;
+  taskENTER_CRITICAL(&lightMux); pressing = false; taskEXIT_CRITICAL(&lightMux);
+  lightReset();   // newly plugged-in (or moved) lamp starts Off
+  logEvent("[light] %s", want ? (want == ATTACHMENT_1 ? "on port 1" : "on port 2") : "removed");
+}
+
+static void sendLightMode() {
+  if (!togglePin) return;
+  char buf[4]; snprintf(buf, sizeof buf, "%d", currentLightMode());
+  events.send(buf, "lightMode", millis());
 }
 
 void systemStatus(){
@@ -311,6 +476,7 @@ void systemStatus(){
   events.send(msg, "portentaHealth", millis());
 
   sendEscState();
+  sendLightMode();
 
   snprintf(msg, sizeof msg, "temp: %d", getTemp());
   events.send(msg, "temperature", millis());
@@ -347,7 +513,7 @@ static bool getFloatArg(AsyncWebServerRequest *request, const char *name, float 
   return false;
 }
  
-// AI module reports correction ~1/s:  /acc/ai/data?dx=1.5&dy=-0.8[&w=40&h=32][&type=portenta][&port=1]
+// AI module reports correction ~1/s:  /acc/ai/data?dx=1.5&dy=-0.8[&w=40&h=32][&conf=87&cls=0][&type=portenta][&port=1]
 // type defaults to grove; pass type=portenta when the Portenta is the sender.
 void aiData(AsyncWebServerRequest *request){
   float dx, dy;
@@ -362,6 +528,11 @@ void aiData(AsyncWebServerRequest *request){
   // Optional bounding-box size (w, h), same pixel units as dx/dy
   float bw = 0, bh = 0;
   const bool hasBox = getFloatArg(request, "w", bw) && getFloatArg(request, "h", bh) && bw > 0 && bh > 0;
+  // Optional detection details, as the Grove Vision AI reports them: confidence 0-100
+  // and class id (class 0 = person in the current model).
+  float conf = -1, cls = -1;
+  const bool hasConf = getFloatArg(request, "conf", conf) && conf >= 0 && conf <= 100;
+  const bool hasCls  = getFloatArg(request, "cls", cls) && cls >= 0 && cls < 1000;
  
   // A data report also proves the module is alive
   HealthModule m = HM_GROVE;
@@ -374,9 +545,11 @@ void aiData(AsyncWebServerRequest *request){
   // Push the target to the web page right away so the marker on the camera image
   // follows it (single line: no '\n' in an SSE event). Skipped when nobody is watching.
   if (events.count() > 0) {
-    char msg[72];
-    if (hasBox) snprintf(msg, sizeof msg, "dx: %.1f, dy: %.1f, w: %.0f, h: %.0f", dx, dy, bw, bh);
-    else        snprintf(msg, sizeof msg, "dx: %.1f, dy: %.1f", dx, dy);
+    char msg[128];
+    int n = snprintf(msg, sizeof msg, "dx: %.1f, dy: %.1f", dx, dy);
+    if (hasBox  && n < (int)sizeof msg) n += snprintf(msg + n, sizeof msg - n, ", w: %.0f, h: %.0f", bw, bh);
+    if (hasConf && n < (int)sizeof msg) n += snprintf(msg + n, sizeof msg - n, ", conf: %.0f", conf);
+    if (hasCls  && n < (int)sizeof msg) n += snprintf(msg + n, sizeof msg - n, ", cls: %.0f", cls);
     events.send(msg, "aiData", millis());
   }
 
@@ -440,7 +613,9 @@ void webApplication(void *pvParameters)
   server.on("/esc/disarm", disarmESC);
 
   // ---    Attachments       --- //
-  server.on("/acc/light/toggle", handleToggle);          // toggle light attachment(s)
+  server.on("/acc/light/toggle", handleToggle);          // press the light's button -> new mode 0-5
+  server.on("/acc/light/state", handleLightState);       // mode the controller thinks the lamp is in
+  server.on("/acc/light/sync", handleLightSync);         // ?mode=N: correct it without pressing
   server.on("/acc/env/health", envHealth);               // health of environmental module(s)
   server.on("/acc/grove/health", groveHealth);           // health of Grove AI module(s)
   server.on("/acc/portenta/health", portentaHealth);     // health of Portenta AI module(s)
@@ -448,6 +623,7 @@ void webApplication(void *pvParameters)
 
   server.addHandler(&events);
   server.begin();
+  envUdpOn = envUdp.begin(ENV_UDP_PORT);   // GPS + environment readings
 
   for(;;){
 
@@ -467,9 +643,15 @@ void webApplication(void *pvParameters)
 
     if (millis() - lastAttachScan >= ATTACH_SCAN_MS) {
       lastAttachScan = millis();
-      checkAttachments();
-      updateTogglePin();
+      // The toggle pin is HIGH during a press; don't rescan the ports until it is done.
+      if (!lightPressBusy()) {
+        checkAttachments();
+        updateTogglePin();
+      }
     }
+    updatePress();
+    receiveEnv();
+    if (lightModeDirty && events.count() > 0) { lightModeDirty = false; sendLightMode(); }
 
     static bool lastArmed = false;
     if (armed != lastArmed) {          // push arm/disarm (incl. failsafe) immediately
