@@ -1059,7 +1059,15 @@ for (const el of devFields()) {
   el.addEventListener("keydown", e => { if (e.key === "Enter") devApply(); });
 }
 $("dev-linkrp").addEventListener("change", devMirror);
-$("dev-toggle").addEventListener("click", () => devShow(!dev.on));
+$("dev-toggle").addEventListener("click", () => {
+  // Turning it on asks first (like arming); turning it off never does.
+  if (!dev.on && !window.confirm(
+      "You are entering development mode.\n\n" +
+      "Dev mode lets you change the PID gains live. Changes reach the motors immediately, even in flight, " +
+      "and wrong values can make the drone unstable or flip it.\n\n" +
+      "Only tune with the drone tethered or props off.\n\nAre you sure?")) return;
+  devShow(!dev.on);
+});
 $("dev-apply").addEventListener("click", devApply);
 $("dev-ireset").addEventListener("click", () => devRun("/dev/ireset", "I terms cleared."));
 $("dev-level").addEventListener("click", () => {
