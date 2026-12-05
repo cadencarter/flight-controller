@@ -215,6 +215,8 @@ extern volatile uint32_t pilotMs;
 extern volatile uint8_t  linkState;
 extern volatile float    appliedPilot;
 extern volatile int      throttleLimitPct;
+extern const char * volatile lastDisarmReason;
+extern volatile uint32_t disarmCount;
 const char *lastArmRefusal();
 void logEvent(const char *fmt, ...);
 static int getTemp();
@@ -711,6 +713,12 @@ void webApplication(void *pvParameters)
     if (armed != lastArmed) {          // push arm/disarm (incl. failsafe) immediately
       lastArmed = armed;
       if (events.count() > 0) { sendEscState(); sendPilotState(); }
+    }
+    // Why it disarmed (failsafe, watchdog, button...), once per disarm
+    static uint32_t lastDisarmSent = 0;
+    if (disarmCount != lastDisarmSent && events.count() > 0) {
+      lastDisarmSent = disarmCount;
+      events.send(lastDisarmReason, "disarmReason", millis());
     }
     // Throttle actually applied + link state, 4x a second while armed (and on changes)
     static uint32_t lastPilotSent = 0;

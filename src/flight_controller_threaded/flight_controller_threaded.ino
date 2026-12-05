@@ -139,8 +139,15 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 #define MOTOR_TEST_MS     1500
 
 // ---------------- Safety ----------------
-#define IMU_TIMEOUT_US     100000  // no attitude for 100 ms while armed -> disarm
-#define TILT_CUTOFF_DEG    60.0f   // tilted beyond this while armed -> disarm (crash/flip)
+// Failsafe thresholds. These were tight enough that normal hiccups cut the motors in
+// testing (a BNO085 self-reset or an I2C stall while the motors spin up easily takes
+// longer than 100 ms; one noisy 60 deg sample was enough to disarm), so they now give
+// short glitches room and only trip on something that persists.
+#define IMU_TIMEOUT_US     300000  // no attitude for 300 ms while armed -> disarm (was 100 ms)
+#define IMU_GAP_US          30000  // attitude older than this: hold the I term (don't integrate stale data)
+#define TILT_CUTOFF_DEG    75.0f   // tilted beyond this ...
+#define TILT_CUTOFF_MS     250     // ... for this long -> disarm (was 60 deg, instantly)
+#define TILT_FLIP_DEG      100.0f  // roll past this (upside down): disarm at once
 #define ARM_MAX_TILT_DEG   20.0f   // refuse to arm unless roughly level
 #define THROTTLE_SLEW      400.0f  // counts/s: max change of the collective throttle (smooths slider jumps)
 
@@ -152,11 +159,11 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 //   100 % = throttleLimitPct of the way from idle to PILOT_FULL_PWM (full ESC travel)
 // The web page re-sends the throttle 10x a second. If that stops (phone locked, Wi-Fi
 // drop, page closed) for PILOT_TIMEOUT_MS: hold the last throttle for FS_HOLD_MS (a
-// brief Wi-Fi hiccup), then lower it by FS_DESCENT_PCT_S per second, and disarm once
+// Wi-Fi hiccup), then lower it by FS_DESCENT_PCT_S per second, and disarm once
 // it has been at 0 for FS_DISARM_MS. Serial input has no timeout (USB, bench use).
 #define PILOT_FULL_PWM       2048    // ~2000 us: where most ESCs reach full throttle
-#define PILOT_TIMEOUT_MS     500
-#define FS_HOLD_MS           1000
+#define PILOT_TIMEOUT_MS     1000    // was 500 ms: Wi-Fi gets choppier with the motors running
+#define FS_HOLD_MS           2000    // was 1 s
 #define FS_DESCENT_PCT_S     5.0f    // % of the slider per second (40 % -> 0 in 8 s)
 #define FS_DISARM_MS         3000
 #define I_MIN_PWM            1325    // I term only integrates above this collective (~liftoff),
@@ -392,10 +399,10 @@ bool pinReserved(uint8_t pin) {
 // The IMU library has unbounded loops (it retries a refused I2C write forever). If the
 // flight task ever stalls in one while armed, the ESC outputs keep sending the last
 // throttle on their own and nothing would stop the motors. A system timer checks every
-// 20 ms that the flight loop is still running; after 100 ms of silence while armed it
+// 20 ms that the flight loop is still running; after 250 ms of silence while armed it
 // forces zero throttle and disarms. It only writes the motor outputs and flags, so it
 // cannot get stuck itself; the flight task logs the event when (if) it resumes.
-#define FLIGHT_STALL_MS 100
+#define FLIGHT_STALL_MS 250   // was 100 ms; the IMU driver can block on an I2C retry
 volatile uint32_t flightBeatMs = 0;       // flight loop heartbeat (millis)
 volatile bool motorWatchdogTripped = false;
 static void motorWatchdog(void *) {
@@ -430,11 +437,17 @@ bool requestArm() {
 }
 const char *lastArmRefusal() { return armRefusal; }
 
+const char * volatile lastDisarmReason = "";   // shown on the web page
+volatile uint32_t disarmCount = 0;             // bumps on every disarm (page sends the reason once)
 void requestDisarm(const char *why) {
   bool was = armed;
   armed = false;
   pilotThrottle = 0.0f;
-  if (was) logEvent("[safety] DISARMED: %s", why);
+  if (was) {
+    lastDisarmReason = why;
+    disarmCount++;
+    logEvent("[safety] DISARMED: %s", why);
+  }
 }
 
 // ---------------- External Control ----------------
@@ -724,12 +737,16 @@ void flightController(void *pvParameters) {
     flightBeatMs = millis();
     if (motorWatchdogTripped) {
       motorWatchdogTripped = false;
+      lastDisarmReason = "motor watchdog: flight loop stalled";
+      disarmCount++;
       logEvent("[safety] DISARMED by motor watchdog: flight loop stalled > %d ms", FLIGHT_STALL_MS);
     }
     setStage(STAGE_IMU_READ);
     readIMU();
     setStage(STAGE_RUNNING);
-    bool imuFresh = imuOk && (micros() - imuLastUs) < IMU_TIMEOUT_US;
+    uint32_t imuAge = micros() - imuLastUs;
+    bool imuFresh = imuOk && imuAge < IMU_TIMEOUT_US;
+    bool imuCurrent = imuOk && imuAge < IMU_GAP_US;   // false during a short gap
 
     // --- Arm request from CLI / web ---
     if (armRequest) {
@@ -751,9 +768,14 @@ void flightController(void *pvParameters) {
     }
 
     // --- Failsafes ---
-    if (armed && !imuFresh) requestDisarm("IMU data stale");
-    if (armed && (fabsf(currentRoll) > TILT_CUTOFF_DEG || fabsf(currentPitch) > TILT_CUTOFF_DEG))
-      requestDisarm("tilt limit exceeded");
+    if (armed && !imuFresh) requestDisarm("IMU data stale (no attitude for 300 ms)");
+    static uint32_t tiltSinceMs = 0;
+    bool tilted = fabsf(currentRoll) > TILT_CUTOFF_DEG || fabsf(currentPitch) > TILT_CUTOFF_DEG;
+    if (!armed || !tilted) tiltSinceMs = 0;
+    else if (!tiltSinceMs) tiltSinceMs = millis() | 1;   // never 0 while set
+    if (armed && fabsf(currentRoll) > TILT_FLIP_DEG) requestDisarm("flipped over");
+    else if (armed && tiltSinceMs && millis() - tiltSinceMs > TILT_CUTOFF_MS)
+      requestDisarm("tilted past 75 deg for 0.25 s");
 
     bool isArmed = armed;
 
@@ -787,7 +809,7 @@ void flightController(void *pvParameters) {
     }
     // The I term only integrates near/above liftoff throttle: sitting on the ground at
     // idle, any tilt of the surface would otherwise wind it up before takeoff.
-    bool integrate = isArmed && baseThrottle >= I_MIN_PWM;
+    bool integrate = isArmed && baseThrottle >= I_MIN_PWM && imuCurrent;
 
     // Mixer runs even while disarmed (at the target throttle) so `imu` can show
     // what it would do when you tilt the frame by hand.

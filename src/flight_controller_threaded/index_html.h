@@ -87,7 +87,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <section class="panel half" id="esc-panel" aria-labelledby="esc-title">
 <div class="panel-head"><div><p class="eyebrow">Flight system</p><h2 id="esc-title">ESC control</h2></div></div>
 <div class="esc-visual"><div><span class="esc-symbol" aria-hidden="true">✣</span><div class="state-label">Controller arm state</div><div id="esc-state" class="state-value" aria-live="polite">Disarmed</div></div><button id="esc" class="switch" role="switch" aria-checked="false" aria-labelledby="esc-title" disabled></button></div>
-<div class="throttle"><div class="thr-head"><span id="thr-label" class="state-label">Throttle</span><b id="thr-val">0 %</b></div><input type="range" id="thr" min="0" max="100" step="1" value="0" disabled aria-labelledby="thr-label"><p id="thr-note" class="hint" aria-live="polite">Arm to enable the throttle.</p><button id="kill" class="primary kill" disabled>Cut motors</button></div><p class="esc-note">Arming spins the props at idle. Raise the throttle to lift off. Keep this page open and the screen on: if the phone stops sending for 0.5 s the drone holds, then slowly descends and disarms.</p><p id="esc-msg" class="msg" role="status"></p>
+<div class="throttle"><div class="thr-head"><span id="thr-label" class="state-label">Throttle</span><b id="thr-val">0 %</b></div><input type="range" id="thr" min="0" max="100" step="1" value="0" disabled aria-labelledby="thr-label"><p id="thr-note" class="hint" aria-live="polite">Arm to enable the throttle.</p><button id="kill" class="primary kill" disabled>Cut motors</button></div><p class="esc-note">Arming spins the props at idle. Raise the throttle to lift off. Keep this page open and the screen on: if the phone stops sending for 1 s the drone holds for 2 s, then slowly descends and disarms.</p><p id="esc-msg" class="msg" role="status"></p>
 </section>
 <section class="panel half" id="env-panel" aria-labelledby="env-title" hidden>
 <div class="panel-head"><div><p class="eyebrow">Attachment · <span id="env-addr"></span></p><h2 id="env-title">GPS &amp; environment</h2></div><span id="env-port" class="number"></span></div>
@@ -252,8 +252,8 @@ function setEsc(on) {
 }
 // ---- Pilot throttle ----
 // The slider value goes to the controller over a WebSocket 10x a second while armed and
-// the page is visible. That stream is the heartbeat: if it stops (screen off, tab hidden,
-// Wi-Fi drop) the controller holds the throttle for 1 s, then descends and disarms.
+// the page is visible. That stream is the heartbeat: if it stops for 1 s (screen off, tab
+// hidden, Wi-Fi drop) the controller holds the throttle for 2 s, then descends and disarms.
 const pilot = {ws: null, applied: 0, link: "OK", limit: 70, busy: false, at: 0};
 function wsOpen() {
   if (pilot.ws && pilot.ws.readyState <= 1) return;   // connecting or open
@@ -920,8 +920,13 @@ onStream("escState", e => {   // "ARMED" / "DISARMED": the controller's real arm
   noteAlive();
   if (escBusy) return;
   const on = String(e.data).trim().toUpperCase() === "ARMED";
-  if (armState && !on) $("esc-msg").textContent = "Controller disarmed (failsafe or another client).";
+  if (armState && !on && !$("esc-msg").textContent) $("esc-msg").textContent = "Controller disarmed (failsafe or another client).";
   if (on !== armState) setEsc(on);
+});
+onStream("disarmReason", e => {   // why the controller disarmed: failsafe name, "web", "Cut motors (web)"...
+  noteAlive();
+  const why = String(e.data).trim();
+  if (why && why !== "web") $("esc-msg").textContent = "Disarmed: " + why + ".";
 });
 onStream("groveHealth",    e => { noteAlive(); parseHealth(e.data, "grove"); });
 onStream("portentaHealth", e => { noteAlive(); parseHealth(e.data, "portenta"); });
