@@ -57,6 +57,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
 @media(max-width:680px){:root:not([data-layout="laptop"]) .vision-body{grid-template-columns:1fr}}
 /* ---- Environment panel + module status table ---- */
 .env-list{margin:22px 0 14px;transition:opacity .2s}.env-list.stale{opacity:.5}.env-list li.env-head{display:block;margin-top:6px;padding:0;background:none;border:0;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.throttle{margin:0 0 14px}.thr-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.thr-head b{font-size:25px;font-weight:500;font-variant-numeric:tabular-nums}#thr{display:block;width:100%;height:40px;margin:6px 0 2px;accent-color:var(--accent)}#thr-note.warn{color:var(--err);font-weight:600}.kill{margin-top:12px;background:#c0392b;color:#fff}.kill:disabled{opacity:.5}
 .light-sync{display:block;margin-top:12px;font-size:12px;color:var(--muted)}.light-sync select{display:block;width:100%;margin-top:6px;padding:10px 12px;border-radius:8px;background:var(--surface);color:var(--ink);border:1px solid var(--edge);font:inherit;font-size:13px}
 .empty-note{min-height:150px;display:grid;place-content:center;gap:4px;margin:22px 0 4px;text-align:center}.empty-note b{font-size:18px;font-weight:500}
 .modules{border-top:1px solid var(--line);padding:20px 0 22px}.modules h3{margin:0 0 12px;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
@@ -86,7 +87,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <section class="panel half" id="esc-panel" aria-labelledby="esc-title">
 <div class="panel-head"><div><p class="eyebrow">Flight system</p><h2 id="esc-title">ESC control</h2></div></div>
 <div class="esc-visual"><div><span class="esc-symbol" aria-hidden="true">✣</span><div class="state-label">Controller arm state</div><div id="esc-state" class="state-value" aria-live="polite">Disarmed</div></div><button id="esc" class="switch" role="switch" aria-checked="false" aria-labelledby="esc-title" disabled></button></div>
-<p class="esc-note">Arming enables motor output.</p><p id="esc-msg" class="msg" role="status"></p>
+<div class="throttle"><div class="thr-head"><span id="thr-label" class="state-label">Throttle</span><b id="thr-val">0 %</b></div><input type="range" id="thr" min="0" max="100" step="1" value="0" disabled aria-labelledby="thr-label"><p id="thr-note" class="hint" aria-live="polite">Arm to enable the throttle.</p><button id="kill" class="primary kill" disabled>Cut motors</button></div><p class="esc-note">Arming spins the props at idle. Raise the throttle to lift off. Keep this page open and the screen on: if the phone stops sending for 0.5 s the drone holds, then slowly descends and disarms.</p><p id="esc-msg" class="msg" role="status"></p>
 </section>
 <section class="panel half" id="env-panel" aria-labelledby="env-title" hidden>
 <div class="panel-head"><div><p class="eyebrow">Attachment · <span id="env-addr"></span></p><h2 id="env-title">GPS &amp; environment</h2></div><span id="env-port" class="number"></span></div>
@@ -223,6 +224,8 @@ function controls() {
   $("btn").disabled = !connected || lightBusy || rebooting;
   $("light-sync").disabled = !connected || lightBusy || rebooting;
   $("esc").disabled = !connected || rebooting;
+  $("thr").disabled = !connected || rebooting || !armState;
+  $("kill").disabled = !connected || rebooting;
   $("reboot").disabled = !connected || rebooting;
 }
 function connection(ok) {
@@ -238,11 +241,60 @@ function checkConnection() {
   return ok;
 }
 function setEsc(on) {
+  const was = armState;
   armState = on;
   $("esc").setAttribute("aria-checked", String(on));
   $("esc-state").textContent = on ? "Armed" : "Disarmed";
-  controls();
+  if (on !== was) {   // arming and disarming both start the slider back at 0
+    $("thr").value = 0; pilot.applied = 0; pilot.link = "OK"; pilot.busy = false;
+  }
+  controls(); thrUi();
 }
+// ---- Pilot throttle ----
+// The slider value goes to the controller over a WebSocket 10x a second while armed and
+// the page is visible. That stream is the heartbeat: if it stops (screen off, tab hidden,
+// Wi-Fi drop) the controller holds the throttle for 1 s, then descends and disarms.
+const pilot = {ws: null, applied: 0, link: "OK", limit: 70, busy: false, at: 0};
+function wsOpen() {
+  if (pilot.ws && pilot.ws.readyState <= 1) return;   // connecting or open
+  try { pilot.ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws"); }
+  catch (_) { pilot.ws = null; return; }
+  pilot.ws.onmessage = e => { if (e.data === "busy") { pilot.busy = true; thrUi(); } };
+  pilot.ws.onclose = () => { pilot.ws = null; };
+}
+function wsSend(text) { if (pilot.ws && pilot.ws.readyState === 1) { pilot.ws.send(text); return true; } return false; }
+function thrSend() {
+  if (!armState || document.hidden || rebooting) return;
+  wsOpen(); wsSend("t:" + $("thr").value);
+}
+function thrUi() {
+  $("thr-val").textContent = $("thr").value + " %";
+  const note = $("thr-note"); let text, warn = false;
+  if (!armState) text = "Arm to enable the throttle.";
+  else if (pilot.busy) { text = "Another phone is flying the drone."; warn = true; }
+  else if (pilot.link === "HOLD") { text = "Link lost: holding " + pilot.applied + " %…"; warn = true; }
+  else if (pilot.link === "DESCEND") { text = "Link lost: descending (" + pilot.applied + " %), will disarm at 0."; warn = true; }
+  else if (pilot.ws && pilot.ws.readyState === 1) text = "Drone at " + pilot.applied + " % · 100 % on the slider = " + pilot.limit + " % power";
+  else text = "Connecting the throttle link…";
+  note.textContent = text; note.classList.toggle("warn", warn);
+}
+setInterval(thrSend, 100);
+$("thr").addEventListener("input", () => { thrUi(); thrSend(); });
+$("kill").addEventListener("click", async () => {
+  $("thr").value = 0; thrUi();
+  wsSend("kill");   // fastest path; the request below works even without the WebSocket
+  try { await request("/esc/disarm", 2500, "POST"); setEsc(false); $("esc-msg").textContent = "Motors cut."; }
+  catch (_) { $("esc-msg").textContent = "Cut motors unconfirmed: check the drone!"; }
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden && armState) { wsOpen(); thrUi(); } });
+onStream("pilot", e => {   // "thr: 42, link: OK, limit: 70": what the controller actually uses
+  noteAlive();
+  const m = /thr:\s*(\d+).*link:\s*(\w+).*limit:\s*(\d+)/i.exec(e.data);
+  if (!m) return;
+  pilot.applied = Number(m[1]); pilot.link = m[2].toUpperCase(); pilot.limit = Number(m[3]); pilot.at = performance.now();
+  thrUi();
+});
+
 // The controller counts the lamp's button presses (it can't read the lamp), so these are
 // its idea of the mode. Same order as the lamp's own button.
 const LIGHT_STATES = ["Off", "Spotlight", "Floodlight", "Ultra Bright", "Red Light", "Flashing Red Light"];
@@ -288,7 +340,7 @@ onStream("lightMode", e => { noteAlive(); if (!lightBusy) showLight(e.data); });
 $("esc").addEventListener("click", async () => {
   if (escBusy || rebooting) return;
   const want = !armState;
-  if (want && !window.confirm("Arm ESCs and enable motor output?")) return;
+  if (want && !window.confirm("Arm the motors? The props will spin at idle.")) return;
   escBusy = true; $("esc").setAttribute("aria-busy", "true"); $("esc-msg").textContent = "";
   setEsc(want); // flip right away so the animation feels instant
   try { await request(want ? "/esc/arm" : "/esc/disarm", 2500, "POST"); }

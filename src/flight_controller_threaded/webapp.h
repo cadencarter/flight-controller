@@ -210,6 +210,11 @@ static int getFlightData(char out[][FLIGHT_MSG_LEN], int max);
 extern volatile bool armed;
 bool requestArm();
 void requestDisarm(const char *why);
+void setPilotThrottle(float t, uint8_t source);
+extern volatile uint32_t pilotMs;
+extern volatile uint8_t  linkState;
+extern volatile float    appliedPilot;
+extern volatile int      throttleLimitPct;
 const char *lastArmRefusal();
 void logEvent(const char *fmt, ...);
 static int getTemp();
@@ -501,6 +506,53 @@ void disarmESC(AsyncWebServerRequest *request){
   request->send(200, "text/plain", "DISARMED");
 }
 
+// ---- Pilot throttle over a WebSocket ----
+// The page sends "t:<0-100>" about 10x a second while armed (that stream is also the
+// link heartbeat: the flight task's failsafe starts when it stops), and "kill" from the
+// Cut motors button. Only one phone flies: the first to send a throttle owns it until it
+// goes quiet for a second or disconnects; others get "busy".
+AsyncWebSocket ws("/ws");
+#define WS_MAX_CLIENTS 2
+#define PILOT_WEB_SOURCE 1      // = PILOT_WEB in the .ino
+static volatile uint32_t pilotClient = 0;
+
+static void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type,
+                      void *arg, uint8_t *data, size_t len) {
+  if (type == WS_EVT_CONNECT) {
+    if (server->count() > WS_MAX_CLIENTS) client->close();
+    return;
+  }
+  if (type == WS_EVT_DISCONNECT) {
+    if (client->id() == pilotClient) pilotClient = 0;   // the failsafe takes it from here
+    return;
+  }
+  if (type != WS_EVT_DATA) return;
+  AwsFrameInfo *info = (AwsFrameInfo *)arg;
+  if (!info->final || info->index != 0 || info->len != len || info->opcode != WS_TEXT || len == 0 || len > 15) return;
+  char msg[16];
+  memcpy(msg, data, len);
+  msg[len] = '\0';
+
+  if (strcmp(msg, "kill") == 0) { requestDisarm("Cut motors (web)"); return; }
+  if (msg[0] != 't' || msg[1] != ':' || !armed) return;
+  char *end;
+  float pct = strtof(msg + 2, &end);
+  if (end == msg + 2 || *end != '\0' || !(pct >= 0.0f && pct <= 100.0f)) return;
+  uint32_t id = client->id();
+  if (pilotClient && pilotClient != id && millis() - pilotMs < 1000) { client->text("busy"); return; }
+  pilotClient = id;
+  setPilotThrottle(pct / 100.0f, PILOT_WEB_SOURCE);
+}
+
+// "thr: 42, link: OK, limit: 70": what the flight task is actually using.
+static void sendPilotState() {
+  static const char *lnk[] = {"OK", "HOLD", "DESCEND"};
+  char msg[48];
+  snprintf(msg, sizeof msg, "thr: %.0f, link: %s, limit: %d",
+           (float)appliedPilot * 100.0f, lnk[linkState % 3], (int)throttleLimitPct);
+  events.send(msg, "pilot", millis());
+}
+
 static bool getFloatArg(AsyncWebServerRequest *request, const char *name, float &out){
   if (request->hasParam(name)) {
     out = request->getParam(name)->value().toFloat();
@@ -621,6 +673,8 @@ void webApplication(void *pvParameters)
   server.on("/acc/portenta/health", portentaHealth);     // health of Portenta AI module(s)
   server.on("/acc/ai/data", aiData);                     // accepts data from ai modules
 
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
   server.addHandler(&events);
   server.begin();
   envUdpOn = envUdp.begin(ENV_UDP_PORT);   // GPS + environment readings
@@ -656,8 +710,19 @@ void webApplication(void *pvParameters)
     static bool lastArmed = false;
     if (armed != lastArmed) {          // push arm/disarm (incl. failsafe) immediately
       lastArmed = armed;
-      if (events.count() > 0) sendEscState();
+      if (events.count() > 0) { sendEscState(); sendPilotState(); }
     }
+    // Throttle actually applied + link state, 4x a second while armed (and on changes)
+    static uint32_t lastPilotSent = 0;
+    static uint8_t lastLink = 0;
+    if (armed && events.count() > 0 && (millis() - lastPilotSent >= 250 || linkState != lastLink)) {
+      lastPilotSent = millis();
+      lastLink = linkState;
+      sendPilotState();
+    }
+    // Free closed WebSocket clients (each holds a buffer until cleaned up)
+    static uint32_t lastWsClean = 0;
+    if (millis() - lastWsClean >= 1000) { lastWsClean = millis(); ws.cleanupClients(WS_MAX_CLIENTS); }
 
     if (millis() - lastRun >= 2500) {
       lastRun = millis();

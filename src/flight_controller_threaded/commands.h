@@ -73,7 +73,7 @@ static const Command commands[] = {
   {"status",    "",               "show system status",        cmdStatus},
   {"reboot",    "",               "restart the chip",          cmdReboot},
   {"echo",      "[text]",         "echo text back",            cmdEcho},
-  {"throttle",  "[up/down/set]",  "change throttle",           cmdThrottle},
+  {"throttle",  "[0-100|up|down|limit N]", "pilot throttle %",   cmdThrottle},
   {"esc",       "[arm/disarm]",   "arm/disarm ESCs",           cmdESC},
   {"debug",     "[on/off]",       "enable/disable debugging",  cmdDebug},
   {"imu",       "",               "show attitude + mixer (bench check)", cmdImu},
