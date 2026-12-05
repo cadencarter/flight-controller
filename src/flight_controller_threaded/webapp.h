@@ -410,9 +410,10 @@ void webApplication(void *pvParameters)
 
 #if USE_ACCESS_POINT
   WiFi.softAPConfig(AP_IP, AP_GATEWAY, AP_SUBNET);
-  // At most 2 devices on the AP (e.g. phone + laptop). Each connected station and each
-  // open event stream costs heap; the default allows 4.
-  WiFi.softAP(AP_SSID, AP_PASS, 1 /*channel*/, 0 /*not hidden*/, 2 /*max stations*/);
+  // Stations = the phone/laptop showing the page PLUS every Wi-Fi module (Grove AI,
+  // Portenta, environmental), which join this AP to report in. 2 locked out the second
+  // module once a phone was connected. 4 = phone + laptop + 2 modules (or 1 viewer + 3).
+  WiFi.softAP(AP_SSID, AP_PASS, 1 /*channel*/, 0 /*not hidden*/, 4 /*max stations*/);
   Serial.print("Connect to Wi-Fi '");
   Serial.print(AP_SSID);
   Serial.println("', then open:");
