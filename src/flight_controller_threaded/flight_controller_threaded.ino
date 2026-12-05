@@ -143,7 +143,7 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 // testing (a BNO085 self-reset or an I2C stall while the motors spin up easily takes
 // longer than 100 ms; one noisy 60 deg sample was enough to disarm), so they now give
 // short glitches room and only trip on something that persists.
-#define IMU_TIMEOUT_US     300000  // no attitude for 300 ms while armed -> disarm (was 100 ms)
+#define IMU_TIMEOUT_US     200000  // no attitude for 200 ms while armed -> disarm (was 100 ms)
 #define IMU_GAP_US          30000  // attitude older than this: hold the I term (don't integrate stale data)
 #define TILT_CUTOFF_DEG    75.0f   // tilted beyond this ...
 #define TILT_CUTOFF_MS     250     // ... for this long -> disarm (was 60 deg, instantly)
@@ -402,7 +402,7 @@ bool pinReserved(uint8_t pin) {
 // 20 ms that the flight loop is still running; after 250 ms of silence while armed it
 // forces zero throttle and disarms. It only writes the motor outputs and flags, so it
 // cannot get stuck itself; the flight task logs the event when (if) it resumes.
-#define FLIGHT_STALL_MS 250   // was 100 ms; the IMU driver can block on an I2C retry
+#define FLIGHT_STALL_MS 150   // was 100 ms; the IMU driver can block on an I2C retry
 volatile uint32_t flightBeatMs = 0;       // flight loop heartbeat (millis)
 volatile bool motorWatchdogTripped = false;
 static void motorWatchdog(void *) {
@@ -768,7 +768,7 @@ void flightController(void *pvParameters) {
     }
 
     // --- Failsafes ---
-    if (armed && !imuFresh) requestDisarm("IMU data stale (no attitude for 300 ms)");
+    if (armed && !imuFresh) requestDisarm("IMU data stale (no attitude for 200 ms)");
     static uint32_t tiltSinceMs = 0;
     bool tilted = fabsf(currentRoll) > TILT_CUTOFF_DEG || fabsf(currentPitch) > TILT_CUTOFF_DEG;
     if (!armed || !tilted) tiltSinceMs = 0;
