@@ -202,7 +202,37 @@ static void moduleStatus(char *out, size_t len, const char *label, HealthModule 
 AsyncWebServer server(80);
 AsyncEventSource events("/events");
 
-void handleRoot(AsyncWebServerRequest *request) { request->send_P(200, "text/html", PAGE); }
+// The page (~71 KB) is streamed straight from flash in pieces as the network takes them.
+// send_P(200, "text/html", PAGE) used to do this, but in current ESPAsyncWebServer
+// versions it copies the whole page into a String first, which needs ONE free 71 KB block
+// of RAM. Once the page grew and the new features used some heap, that block often
+// wasn't there: the copy failed and the browser got an empty, white page while small
+// replies (/acc/light/state) still worked. The callback response exists in both the old
+// and the new library and never needs more than one network buffer.
+void handleRoot(AsyncWebServerRequest *request) {
+  static const size_t len = sizeof(PAGE) - 1;
+  AsyncWebServerResponse *r = request->beginResponse("text/html", len,
+      [](uint8_t *buf, size_t maxLen, size_t index) -> size_t {
+        if (index >= len) return 0;
+        size_t n = len - index;
+        if (n > maxLen) n = maxLen;
+        memcpy(buf, PAGE + index, n);
+        return n;
+      });
+  r->addHeader("Cache-Control", "no-cache");
+  request->send(r);
+}
+
+// GET /mem: heap numbers as plain text, to check memory from a browser without serial.
+void handleMem(AsyncWebServerRequest *request) {
+  char buf[128];
+  snprintf(buf, sizeof buf, "free %u B, lowest %u B, largest block %u B, page %u B",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+           (unsigned)(sizeof(PAGE) - 1));
+  request->send(200, "text/plain", buf);
+}
 
 // ---- Defined in flight_controller_threaded.ino ----
 #define FLIGHT_MSG_LEN 96    // must equal LOG_MSG_LEN (checked by static_assert there)
@@ -658,6 +688,7 @@ void webApplication(void *pvParameters)
 #endif
 
   server.on("/", handleRoot);
+  server.on("/mem", handleMem);                          // heap check from a browser
 
   // ---    Flight Control    --- //
   // Arm and reboot are POST-only, so a browser prefetch, link preview or address-bar
