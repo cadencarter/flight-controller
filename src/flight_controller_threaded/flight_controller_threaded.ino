@@ -121,7 +121,6 @@ volatile bool armed = false;              // only the flight task sets this true
 volatile bool armRequest = false;
 const char * volatile armRefusal = "";
 volatile bool debug = false;
-volatile int  throttle_pwm = 1475;        // hover-ish baseline, tune for your build
 volatile int8_t   motorTestIdx = -1;      // -1 = off, otherwise fm::M_FL..M_RR
 volatile uint32_t motorTestUntilMs = 0;
 volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while disarmed
@@ -140,11 +139,50 @@ volatile float lastMix[4] = {0, 0, 0, 0}; // what the mixer wants, even while di
 #define MOTOR_TEST_MS     1500
 
 // ---------------- Safety ----------------
-#define IMU_TIMEOUT_US     100000  // no attitude for 100 ms while armed -> disarm
-#define TILT_CUTOFF_DEG    60.0f   // tilted beyond this while armed -> disarm (crash/flip)
+// Failsafe thresholds. These were tight enough that normal hiccups cut the motors in
+// testing (a BNO085 self-reset or an I2C stall while the motors spin up easily takes
+// longer than 100 ms; one noisy 60 deg sample was enough to disarm), so they now give
+// short glitches room and only trip on something that persists.
+#define IMU_TIMEOUT_US     300000  // no attitude for 300 ms while armed -> disarm (was 100 ms)
+#define IMU_GAP_US          30000  // attitude older than this: hold the I term (don't integrate stale data)
+#define TILT_CUTOFF_DEG    75.0f   // tilted beyond this ...
+#define TILT_CUTOFF_MS     250     // ... for this long -> disarm (was 60 deg, instantly)
+#define TILT_FLIP_DEG      100.0f  // roll past this (upside down): disarm at once
 #define ARM_MAX_TILT_DEG   20.0f   // refuse to arm unless roughly level
-#define THROTTLE_SLEW      400.0f  // counts/s: arming ramps from idle to throttle_pwm (~1 s)
+#define THROTTLE_SLEW      400.0f  // counts/s: max change of the collective throttle (smooths slider jumps)
 
+// ---------------- Pilot throttle ----------------
+// No RC receiver: throttle comes from the web page (slider, over a WebSocket) or the
+// serial `throttle` command. Arming only spins the props at idle; the drone climbs
+// only when the pilot raises the throttle.
+//   0 %   = ARMED_IDLE_PWM
+//   100 % = throttleLimitPct of the way from idle to PILOT_FULL_PWM (full ESC travel)
+// The web page re-sends the throttle 10x a second. If that stops (phone locked, Wi-Fi
+// drop, page closed) for PILOT_TIMEOUT_MS: hold the last throttle for FS_HOLD_MS (a
+// Wi-Fi hiccup), then lower it by FS_DESCENT_PCT_S per second, and disarm once
+// it has been at 0 for FS_DISARM_MS. Serial input has no timeout (USB, bench use).
+#define PILOT_FULL_PWM       2048    // ~2000 us: where most ESCs reach full throttle
+#define PILOT_TIMEOUT_MS     1000    // was 500 ms: Wi-Fi gets choppier with the motors running
+#define FS_HOLD_MS           2000    // was 1 s
+#define FS_DESCENT_PCT_S     5.0f    // % of the slider per second (40 % -> 0 in 8 s)
+#define FS_DISARM_MS         3000
+#define I_MIN_PWM            1325    // I term only integrates above this collective (~liftoff),
+                                     // so it doesn't wind up while sitting on the ground at idle
+#define BENCH_PREVIEW_PWM    1475    // collective used for the `imu` mixer preview while disarmed
+enum { PILOT_NONE = 0, PILOT_WEB, PILOT_SERIAL };
+using fm::LINK_OK; using fm::LINK_HOLD; using fm::LINK_DESCEND;
+volatile float    pilotThrottle = 0.0f;   // 0..1, last value from the pilot
+volatile uint32_t pilotMs = 0;            // millis() of the last web update
+volatile uint8_t  pilotSource = PILOT_NONE;
+volatile int      throttleLimitPct = 70;  // slider 100 % = this share of the travel (safe testing)
+volatile uint8_t  linkState = LINK_OK;    // written by the flight task, shown on the page
+volatile float    appliedPilot = 0.0f;    // 0..1 the flight task is actually using
+
+void setPilotThrottle(float t, uint8_t source) {
+  pilotThrottle = fm::clampf(t, 0.0f, 1.0f);
+  pilotSource = source;
+  pilotMs = millis();
+}
 // ---------------- Threading ----------------
 TaskHandle_t FlightThread =       NULL;
 TaskHandle_t CLIThread =          NULL;
@@ -361,10 +399,10 @@ bool pinReserved(uint8_t pin) {
 // The IMU library has unbounded loops (it retries a refused I2C write forever). If the
 // flight task ever stalls in one while armed, the ESC outputs keep sending the last
 // throttle on their own and nothing would stop the motors. A system timer checks every
-// 20 ms that the flight loop is still running; after 100 ms of silence while armed it
+// 20 ms that the flight loop is still running; after 250 ms of silence while armed it
 // forces zero throttle and disarms. It only writes the motor outputs and flags, so it
 // cannot get stuck itself; the flight task logs the event when (if) it resumes.
-#define FLIGHT_STALL_MS 100
+#define FLIGHT_STALL_MS 250   // was 100 ms; the IMU driver can block on an I2C retry
 volatile uint32_t flightBeatMs = 0;       // flight loop heartbeat (millis)
 volatile bool motorWatchdogTripped = false;
 static void motorWatchdog(void *) {
@@ -399,27 +437,48 @@ bool requestArm() {
 }
 const char *lastArmRefusal() { return armRefusal; }
 
+const char * volatile lastDisarmReason = "";   // shown on the web page
+volatile uint32_t disarmCount = 0;             // bumps on every disarm (page sends the reason once)
 void requestDisarm(const char *why) {
   bool was = armed;
   armed = false;
-  if (was) logEvent("[safety] DISARMED: %s", why);
+  pilotThrottle = 0.0f;
+  if (was) {
+    lastDisarmReason = why;
+    disarmCount++;
+    logEvent("[safety] DISARMED: %s", why);
+  }
 }
 
 // ---------------- External Control ----------------
 static void cmdThrottle(int argc, char **argv) {
-  if (argc < 2) { Serial.printf("throttle is %d (range %d..%d)\n", throttle_pwm, MIN_PWM, MAX_PWM); return; }
-  int t = throttle_pwm;
+  static const char *src[] = {"none", "web", "serial"};
+  static const char *lnk[] = {"OK", "LOST - holding", "LOST - descending"};
+  if (argc < 2) {
+    Serial.printf("throttle %.0f %% (source %s, link %s), limit %d %%: 100 %% = %.0f us\n",
+                  pilotThrottle * 100.0f, src[pilotSource % 3], lnk[linkState % 3], throttleLimitPct,
+                  COUNTS_TO_US(ARMED_IDLE_PWM + throttleLimitPct / 100.0f * (PILOT_FULL_PWM - ARMED_IDLE_PWM)));
+    return;
+  }
+  if (strcasecmp(argv[1], "limit") == 0) {
+    int v = argc >= 3 ? atoi(argv[2]) : 0;
+    if (v < 10 || v > 100) { Serial.println("usage: throttle limit <10-100>"); return; }
+    throttleLimitPct = v;
+    Serial.printf("Throttle limit %d %%\n", v);
+    return;
+  }
+  if (!armed) { Serial.println("Arm first (esc arm). Arming resets the throttle to 0 %."); return; }
+  float t = pilotThrottle * 100.0f;
   if (strcasecmp(argv[1], "up") == 0)        t += 5;
   else if (strcasecmp(argv[1], "down") == 0) t -= 5;
-  else if (strcasecmp(argv[1], "set") == 0 && argc >= 3) {
+  else {
     char *end;
-    long v = strtol(argv[2], &end, 10);
-    if (*end != '\0') { Serial.printf("Invalid number: %s\n", argv[2]); return; }
-    t = (int)v;
+    float v = strtof(argv[1], &end);
+    if (end == argv[1] || *end != '\0') { Serial.println("usage: throttle [<0-100> | up | down | limit <10-100>]"); return; }
+    t = v;
   }
-  else { Serial.println("usage: throttle [up|down|set <counts>]"); return; }
-  throttle_pwm = constrain(t, MIN_PWM, MAX_PWM);
-  Serial.printf("Throttle changed to %d (%.0f us)\n", throttle_pwm, COUNTS_TO_US(throttle_pwm));
+  setPilotThrottle(t / 100.0f, PILOT_SERIAL);
+  Serial.printf("Throttle %.0f %%\n", pilotThrottle * 100.0f);
 }
 static void cmdESC(int argc, char **argv) {
   if (argc < 2) { Serial.printf("ESCs are %s\n", armed ? "ARMED" : "disarmed"); return; }
@@ -651,8 +710,6 @@ void commandLineInterface(void *pvParameters) {
 void flightController(void *pvParameters) {
   float desiredX = 0.0f; // lateral
   float desiredY = 0.0f; // forward/back
-  float desiredZ = 0.0f; // vertical
-  const float maxClimbPWM = 300.0f;
 
   float baseThrottle = ARMED_IDLE_PWM;
   int counter = 0;
@@ -680,12 +737,16 @@ void flightController(void *pvParameters) {
     flightBeatMs = millis();
     if (motorWatchdogTripped) {
       motorWatchdogTripped = false;
+      lastDisarmReason = "motor watchdog: flight loop stalled";
+      disarmCount++;
       logEvent("[safety] DISARMED by motor watchdog: flight loop stalled > %d ms", FLIGHT_STALL_MS);
     }
     setStage(STAGE_IMU_READ);
     readIMU();
     setStage(STAGE_RUNNING);
-    bool imuFresh = imuOk && (micros() - imuLastUs) < IMU_TIMEOUT_US;
+    uint32_t imuAge = micros() - imuLastUs;
+    bool imuFresh = imuOk && imuAge < IMU_TIMEOUT_US;
+    bool imuCurrent = imuOk && imuAge < IMU_GAP_US;   // false during a short gap
 
     // --- Arm request from CLI / web ---
     if (armRequest) {
@@ -697,6 +758,9 @@ void flightController(void *pvParameters) {
         motorTestIdx = -1;
         resetControllers();
         baseThrottle = ARMED_IDLE_PWM;
+        pilotThrottle = 0.0f;          // arming never starts above idle
+        pilotSource = PILOT_NONE;
+        linkState = LINK_OK;
         armed = true;
         logEvent("[safety] ARMED");
       }
@@ -704,26 +768,53 @@ void flightController(void *pvParameters) {
     }
 
     // --- Failsafes ---
-    if (armed && !imuFresh) requestDisarm("IMU data stale");
-    if (armed && (fabsf(currentRoll) > TILT_CUTOFF_DEG || fabsf(currentPitch) > TILT_CUTOFF_DEG))
-      requestDisarm("tilt limit exceeded");
+    if (armed && !imuFresh) requestDisarm("IMU data stale (no attitude for 300 ms)");
+    static uint32_t tiltSinceMs = 0;
+    bool tilted = fabsf(currentRoll) > TILT_CUTOFF_DEG || fabsf(currentPitch) > TILT_CUTOFF_DEG;
+    if (!armed || !tilted) tiltSinceMs = 0;
+    else if (!tiltSinceMs) tiltSinceMs = millis() | 1;   // never 0 while set
+    if (armed && fabsf(currentRoll) > TILT_FLIP_DEG) requestDisarm("flipped over");
+    else if (armed && tiltSinceMs && millis() - tiltSinceMs > TILT_CUTOFF_MS)
+      requestDisarm("tilted past 75 deg for 0.25 s");
 
-    // --- Throttle: ramp up after arming instead of jumping straight to hover ---
-    float targetThrottle = throttle_pwm + fm::clampf(desiredZ, -1.0f, 1.0f) * maxClimbPWM;
     bool isArmed = armed;
+
+    // --- Pilot throttle, with the web link failsafe (fm::linkFailsafe) ---
+    static const fm::LinkConfig linkCfg = {PILOT_TIMEOUT_MS, FS_HOLD_MS, FS_DESCENT_PCT_S / 100.0f, FS_DISARM_MS};
+    static fm::LinkFailsafe fs = {0.0f, 0.0f, LINK_OK};
+    float pilot = pilotThrottle;
+    uint8_t link = LINK_OK;
+    if (isArmed && pilotSource == PILOT_WEB) {
+      bool disarmNow;
+      uint32_t lastMs = pilotMs;                     // read before millis(): the web task may
+      int32_t age = (int32_t)(millis() - lastMs);    // update it in between (age would wrap)
+      pilot = fm::linkFailsafe(pilot, age > 0 ? (float)age : 0.0f, dt, linkCfg, fs, disarmNow);
+      link = (uint8_t)fs.state;
+      if (link != LINK_OK && linkState == LINK_OK)
+        logEvent("[safety] throttle link lost: holding %.0f %%, then descending", fs.throttle * 100.0f);
+      if (link == LINK_OK && linkState != LINK_OK) logEvent("[safety] throttle link back");
+      if (disarmNow) requestDisarm("throttle link lost (descended to idle)");
+    } else {
+      fs.state = LINK_OK;
+    }
+    linkState = link;
+    appliedPilot = isArmed ? pilot : 0.0f;
+
+    float targetThrottle = ARMED_IDLE_PWM +
+        pilot * (throttleLimitPct / 100.0f) * (PILOT_FULL_PWM - ARMED_IDLE_PWM);
     if (isArmed) baseThrottle = fm::approach(baseThrottle, targetThrottle, THROTTLE_SLEW * dt);
     else {
       baseThrottle = ARMED_IDLE_PWM;
       resetControllers();
     }
-    // Only integrate once the throttle ramp is finished, so the I term does not wind
-    // up while the drone is still sitting on the ground.
-    bool integrate = isArmed && baseThrottle >= targetThrottle - 1.0f;
+    // The I term only integrates near/above liftoff throttle: sitting on the ground at
+    // idle, any tilt of the surface would otherwise wind it up before takeoff.
+    bool integrate = isArmed && baseThrottle >= I_MIN_PWM && imuCurrent;
 
     // Mixer runs even while disarmed (at the target throttle) so `imu` can show
     // what it would do when you tilt the frame by hand.
     fm::Mix mix = computeMotorOutputs(desiredX, desiredY,
-                                      isArmed ? baseThrottle : targetThrottle, dt, integrate);
+                                      isArmed ? baseThrottle : (float)BENCH_PREVIEW_PWM, dt, integrate);
     for (int i = 0; i < 4; i++) lastMix[i] = mix.m[i];
 
     MotorOutputs m;

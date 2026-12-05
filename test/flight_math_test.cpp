@@ -291,7 +291,42 @@ static void preloadedTakeoff() {
   CHECK(fabsf(sim.ang[0] * R2D) < 1.0f, "preloaded I term froze the drone at %.1f deg", sim.ang[0] * R2D);
 }
 
+// Web throttle link failsafe: 200 Hz loop, link drops with the drone at 40 %.
+static void linkFailsafeTest() {
+  const fm::LinkConfig c = {500, 1000, 0.05f, 3000};
+  fm::LinkFailsafe f = {0, 0, fm::LINK_OK};
+  const float dt = 0.005f;
+  bool disarm = false;
+  float out = 0, ageMs = 0, t = 0, disarmAt = -1, holdOut = -1, at2s = -1;
+  // link OK: passes the pilot value through
+  out = fm::linkFailsafe(0.4f, 100, dt, c, f, disarm);
+  CHECK(out == 0.4f && f.state == fm::LINK_OK && !disarm, "link OK passes 40 %% through (%.2f)", out);
+  // link lost at t = 0 (last message at t = 0)
+  for (int i = 0; i < 20000 && disarmAt < 0; i++) {
+    t = i * dt; ageMs = t * 1000;
+    out = fm::linkFailsafe(0.9f /* stale pilot value must be ignored */, ageMs, dt, c, f, disarm);
+    if (ageMs > 400 && ageMs < 500) CHECK(f.state == fm::LINK_OK, "still OK at %.0f ms", ageMs);
+    if (ageMs > 1000 && ageMs < 1100) holdOut = out;
+    if (fabsf(t - 2.5f) < dt / 2) at2s = out;
+    if (disarm) disarmAt = t;
+  }
+  // the first lost step latches the throttle being sent when the link went (0.9 here
+  // is what the pilot value read as at that moment, so that is what it holds)
+  CHECK(fabsf(holdOut - 0.9f) < 1e-4f, "holds the last throttle for 1 s (%.3f)", holdOut);
+  CHECK(at2s > 0.8f && at2s < 0.9f, "descending 5 %%/s after the hold (%.3f at 2.5 s)", at2s);
+  float expect = 0.5f + 1.0f + 0.9f / 0.05f + 3.0f;   // timeout + hold + descent + idle wait
+  CHECK(disarmAt > 0 && fabsf(disarmAt - expect) < 0.1f, "disarms after descending to 0 + 3 s (%.2f s, expect %.2f)", disarmAt, expect);
+  // link back mid-descent: pilot value used again, state OK
+  fm::LinkFailsafe g = {0, 0, fm::LINK_OK};
+  for (int i = 0; i < 400; i++) fm::linkFailsafe(0.4f, i * 5.0f, dt, c, g, disarm);   // 2 s lost
+  CHECK(g.state == fm::LINK_DESCEND, "descending after 2 s lost");
+  out = fm::linkFailsafe(0.3f, 50, dt, c, g, disarm);
+  CHECK(g.state == fm::LINK_OK && out == 0.3f && !disarm, "link back: pilot value again (%.2f)", out);
+  printf("web throttle link failsafe: hold 1 s, descend 5 %%/s, disarm at %.2f s after a drop at 90 %%\n", disarmAt);
+}
+
 int main() {
+  linkFailsafeTest();
   unitTests();
   preloadedTakeoff();
   robustness();

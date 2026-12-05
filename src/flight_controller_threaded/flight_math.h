@@ -134,4 +134,36 @@ inline Mix mixQuadX(float throttle, float roll, float pitch, float yaw,
   return o;
 }
 
+// ---------------- Pilot link failsafe ----------------
+// Web throttle: the page re-sends the throttle every 100 ms. When that stops for
+// timeoutMs: hold the last throttle for holdMs (brief Wi-Fi hiccup), then lower it by
+// descentPerS (0..1 per second), and ask for a disarm once it has sat at 0 for disarmMs.
+// When the link comes back, the pilot's value is used again (the caller slews it).
+enum { LINK_OK = 0, LINK_HOLD = 1, LINK_DESCEND = 2 };
+struct LinkFailsafe {
+  float throttle;      // throttle used while lost
+  float zeroForMs;     // how long it has been at 0
+  int state;           // LINK_OK / LINK_HOLD / LINK_DESCEND
+};
+struct LinkConfig { float timeoutMs, holdMs, descentPerS, disarmMs; };
+
+// Returns the throttle (0..1) to use. `ageMs` = time since the last pilot update.
+inline float linkFailsafe(float pilot, float ageMs, float dt, const LinkConfig &c,
+                          LinkFailsafe &f, bool &disarm) {
+  disarm = false;
+  if (ageMs <= c.timeoutMs) { f.state = LINK_OK; f.zeroForMs = 0.0f; return pilot; }
+  if (f.state == LINK_OK) { f.throttle = pilot; f.zeroForMs = 0.0f; }
+  if (ageMs > c.timeoutMs + c.holdMs) {
+    f.state = LINK_DESCEND;
+    f.throttle = fmaxf(0.0f, f.throttle - c.descentPerS * dt);
+  } else {
+    f.state = LINK_HOLD;
+  }
+  if (f.throttle <= 0.0f) {
+    f.zeroForMs += dt * 1000.0f;
+    if (f.zeroForMs > c.disarmMs) disarm = true;
+  }
+  return f.throttle;
+}
+
 }  // namespace fm

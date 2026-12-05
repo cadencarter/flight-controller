@@ -21,7 +21,8 @@ so verify all of this before flying. It takes about 5 minutes over serial (11520
 5. **Level trim:** set the frame on a level surface and run `level`. Paste the
    printed `ROLL_TRIM` / `PITCH_TRIM` into the sketch.
 6. **Arm test:** `esc arm` should refuse if the IMU isn't reporting or the frame is
-   tilted more than 20°. Once armed, tilting past 60° must disarm.
+   tilted more than 20°. Once armed, holding it past 75° for a quarter second must
+   disarm, and the page shows why ("Disarmed: tilted past 75 deg ...").
 
 First flights: tether the drone, keep throttle low, and tune `kp` / `kd` first
 (raise `kp` until it oscillates, back off ~30 %; raise `kd` to damp). Then use `ki`
