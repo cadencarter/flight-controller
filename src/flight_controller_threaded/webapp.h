@@ -223,6 +223,56 @@ void handleRoot(AsyncWebServerRequest *request) {
   request->send(r);
 }
 
+// ---- Dev mode: live PID tuning (/dev/...) ----
+// GET  /dev/pid                             -> JSON: gains, D filter, trims, I terms, attitude
+// POST /dev/pid?axis=rp|roll|pitch|yaw[&kp=][&ki=][&kd=][&dlpf=]   (any subset)
+// POST /dev/ireset | /dev/level | /dev/save | /dev/defaults
+// Dev mode (live PID tuning), in the .ino
+const char *devSetGains(const char *axis, float kp, float ki, float kd);
+const char *devSetDlpf(float hz);
+void devIReset();
+const char *devLevel();
+const char *devSave();
+void devDefaults();
+int devPidJson(char *out, size_t len);
+static bool argStr(AsyncWebServerRequest *r, const char *name, String &out) {
+  if (r->hasParam(name))       { out = r->getParam(name)->value(); return true; }
+  if (r->hasParam(name, true)) { out = r->getParam(name, true)->value(); return true; }
+  return false;
+}
+static float argNum(AsyncWebServerRequest *r, const char *name) {   // NaN = absent or not a number
+  String v;
+  if (!argStr(r, name, v)) return NAN;
+  char *end;
+  float f = strtof(v.c_str(), &end);
+  return (end == v.c_str() || *end) ? -1.0f /* out of range -> refused */ : f;
+}
+static void sendPidJson(AsyncWebServerRequest *request) {
+  char buf[480];
+  devPidJson(buf, sizeof buf);
+  AsyncWebServerResponse *r = request->beginResponse(200, "application/json", buf);
+  r->addHeader("Cache-Control", "no-store");
+  request->send(r);
+}
+static void devReply(AsyncWebServerRequest *request, const char *err) {
+  if (err) request->send(409, "text/plain", err);
+  else sendPidJson(request);
+}
+void devPidGet(AsyncWebServerRequest *request) { sendPidJson(request); }
+void devPidSet(AsyncWebServerRequest *request) {
+  const char *err = nullptr;
+  float dlpf = argNum(request, "dlpf");
+  if (!isnan(dlpf)) err = devSetDlpf(dlpf);
+  String axis;
+  if (!err && argStr(request, "axis", axis))
+    err = devSetGains(axis.c_str(), argNum(request, "kp"), argNum(request, "ki"), argNum(request, "kd"));
+  devReply(request, err);
+}
+void devIResetH(AsyncWebServerRequest *request)   { devIReset(); devReply(request, nullptr); }
+void devLevelH(AsyncWebServerRequest *request)    { devReply(request, devLevel()); }
+void devSaveH(AsyncWebServerRequest *request)     { devReply(request, devSave()); }
+void devDefaultsH(AsyncWebServerRequest *request) { devDefaults(); devReply(request, nullptr); }
+
 // GET /mem: heap numbers as plain text, to check memory from a browser without serial.
 void handleMem(AsyncWebServerRequest *request) {
   char buf[128];
@@ -689,6 +739,12 @@ void webApplication(void *pvParameters)
 
   server.on("/", handleRoot);
   server.on("/mem", handleMem);                          // heap check from a browser
+  server.on("/dev/pid", HTTP_GET, devPidGet);            // dev mode: live PID tuning
+  server.on("/dev/pid", HTTP_POST, devPidSet);
+  server.on("/dev/ireset", HTTP_POST, devIResetH);
+  server.on("/dev/level", HTTP_POST, devLevelH);
+  server.on("/dev/save", HTTP_POST, devSaveH);
+  server.on("/dev/defaults", HTTP_POST, devDefaultsH);
 
   // ---    Flight Control    --- //
   // Arm and reboot are POST-only, so a browser prefetch, link preview or address-bar
