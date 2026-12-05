@@ -568,13 +568,13 @@ onStream(MONITOR_EVENT, e => {
 // to the controller and has no address. "health" names the controller's response timer for it.
 const MODULES = {
   LIGHT:         {label: "Light module",         ip: null,           health: null},
-  GROVE_AI:      {label: "Grove AI module",      ip: "192.168.4.10", health: "ai"},
-  PORTENTA_AI:   {label: "Portenta AI module",   ip: "192.168.4.11", health: "ai"},
+  GROVE_AI:      {label: "Grove AI module",      ip: "192.168.4.10", health: "grove",    frameGapMs: 150},
+  PORTENTA_AI:   {label: "Portenta AI module",   ip: "192.168.4.11", health: "portenta", frameGapMs: 0},
   ENVIRONMENTAL: {label: "Environmental module", ip: "192.168.4.20", health: "env"},
 };
 const AI_KEYS = ["GROVE_AI", "PORTENTA_AI"];
 const VISION_PATH = "/vision/img";          // JPEG of the latest frame, served by each AI module
-const VISION_GAP_MS = 150;                  // pause between frames
+// Pause between frames is per module ("frameGapMs" above): 0 asks for the next frame as soon as the last one arrives.
 const VISION_RETRY_MS = 1500;               // wait after a failed frame
 const VISION_TIMEOUT_MS = 4000;             // give up on a frame after this long
 const VISION_STALE_MS = 3000;               // no frame for this long = stream stalled
@@ -584,8 +584,8 @@ const ENV_POLL_MS = 2000, ENV_STALE_MS = 6000;
 const MODULE_TIMEOUT_MS = 15000;            // same limit the controller uses
 
 const att = {ports: ["NONE", "NONE"], got: false};   // index 0 = port 1, index 1 = port 2
-const health = {ai: null, env: null};                // {state, ageMs, at} from the controller's status events
-const aiDelta = {dx: 0, dy: 0, at: 0};
+const health = {grove: null, portenta: null, env: null};   // {state, ageMs, at} from the controller's status events
+const aiDelta = {dx: 0, dy: 0, w: 0, h: 0, at: 0};
 
 const hasModule = type => att.ports.includes(type);
 function portLabel(type) {
@@ -628,20 +628,39 @@ function crosshair(ctx, cx, cy, W, lw, color) {
   cross(color, lw);
   ctx.fillStyle = color; ctx.beginPath(); ctx.arc(cx, cy, lw * .8, 0, 7); ctx.fill();
 }
+// Bounding box around the detected object, centred on the reported target point
+function targetBox(ctx, x, y, w, h, lw, color) {
+  const left = x - w / 2, top = y - h / 2;
+  ctx.strokeStyle = "rgba(0,0,0,.65)"; ctx.lineWidth = lw + 2; ctx.strokeRect(left, top, w, h);   // dark outline
+  ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.strokeRect(left, top, w, h);
+}
+// Crosshair with a ring, drawn on the detected object (the centre crosshair stays at the image centre)
+function targetCrosshair(ctx, x, y, W, lw, color) {
+  const r = W * 0.035, arm = W * 0.075;
+  const mark = (style, width) => {
+    ctx.strokeStyle = style; ctx.lineWidth = width; ctx.beginPath();
+    ctx.arc(x, y, r, 0, 7);
+    ctx.moveTo(x - arm, y); ctx.lineTo(x - r, y); ctx.moveTo(x + r, y); ctx.lineTo(x + arm, y);
+    ctx.moveTo(x, y - arm); ctx.lineTo(x, y - r); ctx.moveTo(x, y + r); ctx.lineTo(x, y + arm);
+    ctx.stroke();
+  };
+  mark("rgba(0,0,0,.65)", lw + 2);   // dark outline so it stays visible on any image
+  mark(color, lw);
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, lw * .8, 0, 7); ctx.fill();
+}
 const deltaFresh = () => aiDelta.at && performance.now() - aiDelta.at < AI_DELTA_FRESH_MS;
 const signed = n => (n > 0 ? "+" : "") + n;
 function visionDraw(v, img) {
   const cv = v.cv, ctx = cv.getContext("2d");
   if (cv.width !== img.naturalWidth || cv.height !== img.naturalHeight) { cv.width = img.naturalWidth; cv.height = img.naturalHeight; }
+  v.img = img;
   const W = v.w = cv.width, H = v.h = cv.height, cx = W / 2, cy = H / 2, lw = Math.max(2, W / 200);
   ctx.drawImage(img, 0, 0);
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#ffffff";
   if (deltaFresh()) {   // target point = image centre + the offset reported to the controller
     const tx = Math.min(W, Math.max(0, cx + aiDelta.dx)), ty = Math.min(H, Math.max(0, cy + aiDelta.dy));
-    ctx.strokeStyle = "rgba(0,0,0,.65)"; ctx.lineWidth = lw + 2; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(tx, ty); ctx.stroke();
-    ctx.strokeStyle = "#ff5252"; ctx.lineWidth = lw; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(tx, ty); ctx.stroke();
-    ctx.fillStyle = "#ff5252"; ctx.strokeStyle = "rgba(0,0,0,.65)"; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(tx, ty, lw * 2.2, 0, 7); ctx.stroke(); ctx.fill();
+    if (aiDelta.w > 0 && aiDelta.h > 0) targetBox(ctx, tx, ty, aiDelta.w, aiDelta.h, lw, "#ff5252");
+    targetCrosshair(ctx, tx, ty, W, lw, "#ff5252");
   }
   crosshair(ctx, cx, cy, W, lw, accent);   // drawn last so it sits on top
   visionList(v);
@@ -649,8 +668,10 @@ function visionDraw(v, img) {
 }
 function visionList(v) {
   const rows = [];
-  if (deltaFresh()) rows.push(["#ff5252", "Target offset", `Δx ${signed(Math.round(aiDelta.dx))}  Δy ${signed(Math.round(aiDelta.dy))}`]);
-  else rows.push(["", "No target data", ""]);
+  if (deltaFresh()) {
+    rows.push(["#ff5252", "Target offset", `Δx ${signed(Math.round(aiDelta.dx))}  Δy ${signed(Math.round(aiDelta.dy))}`]);
+    if (aiDelta.w > 0 && aiDelta.h > 0) rows.push(["#ff5252", "Box size", `${Math.round(aiDelta.w)}×${Math.round(aiDelta.h)} px`]);
+  } else rows.push(["", "No target data", ""]);
   rows.push(["", "Address", v.mod.ip]);
   v.list.replaceChildren(...rows.map(([c, a, b]) => {
     const li = document.createElement("li"), sp = document.createElement("span");
@@ -668,7 +689,7 @@ function visionFetch(v) {
   const finish = ok => {
     if (done) return; done = true; clearTimeout(guard);
     if (!v.running) return;
-    if (ok) { v.rtt = performance.now() - t0; v.lastRx = performance.now(); v.frames++; visionDraw(v, img); visionNext(v, VISION_GAP_MS); }
+    if (ok) { v.rtt = performance.now() - t0; v.lastRx = performance.now(); v.frames++; visionDraw(v, img); visionNext(v, v.mod.frameGapMs); }
     else visionNext(v, VISION_RETRY_MS);
   };
   const guard = setTimeout(() => { img.onload = img.onerror = null; img.src = ""; finish(false); }, VISION_TIMEOUT_MS);
@@ -778,7 +799,7 @@ onStream("attachments", e => {   // "att1: LIGHT, att2: NONE"
   att.ports = [m[1].toUpperCase(), m[2].toUpperCase()]; att.got = true;
   applyAttachments(); renderModules();
 });
-function parseHealth(data, key) {   // "env: OK (3200 ms since last)", "ai: WAITING (no contact yet)", "ai: TIMEOUT (16000 ms since last)"
+function parseHealth(data, key) {   // "env: OK (3200 ms since last)", "grove: WAITING (no contact yet)", "portenta: TIMEOUT (16000 ms since last)"
   const m = /:\s*(OK|TIMEOUT|WAITING)(?:\s*\(\s*(\d+)\s*ms)?/i.exec(data);
   if (!m) return;
   health[key] = {state: m[1].toUpperCase(), ageMs: m[2] != null ? Number(m[2]) : null, at: performance.now()};
@@ -792,11 +813,17 @@ onStream("escState", e => {   // "ARMED" / "DISARMED": the controller's real arm
   if (armState && !on) $("esc-msg").textContent = "Controller disarmed (failsafe or another client).";
   if (on !== armState) setEsc(on);
 });
-onStream("aiHealth",  e => { noteAlive(); parseHealth(e.data, "ai"); });
-onStream("aiData", e => {   // optional, "dx: 1.5, dy: -0.8": the correction the AI module just reported
+onStream("groveHealth",    e => { noteAlive(); parseHealth(e.data, "grove"); });
+onStream("portentaHealth", e => { noteAlive(); parseHealth(e.data, "portenta"); });
+onStream("aiData", e => {   // "dx: 1.5, dy: -0.8" or "dx: 1.5, dy: -0.8, w: 40, h: 32": the target the AI module just reported
   noteAlive();
   const m = /dx\s*[:=]\s*(-?\d+(?:\.\d+)?)\D+dy\s*[:=]\s*(-?\d+(?:\.\d+)?)/i.exec(e.data);
-  if (m) { aiDelta.dx = Number(m[1]); aiDelta.dy = Number(m[2]); aiDelta.at = performance.now(); }
+  if (m) {
+    aiDelta.dx = Number(m[1]); aiDelta.dy = Number(m[2]); aiDelta.at = performance.now();
+    const bw = /\bw\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(e.data), bh = /\bh\s*[:=]\s*(\d+(?:\.\d+)?)/i.exec(e.data);   // optional box size
+    aiDelta.w = bw ? Number(bw[1]) : 0; aiDelta.h = bh ? Number(bh[1]) : 0;
+    for (const v of Object.values(visionPanels)) if (!v.el.hidden && v.img) visionDraw(v, v.img);   // move the marker now, not at the next frame
+  }
 });
 
 // ---- Status loop: connection indicator, telemetry ages and module table (started last) ----

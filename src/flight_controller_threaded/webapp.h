@@ -34,7 +34,7 @@ static char *lines[SYSMON_MAX_LINES];
 // Only the LIGHT module is identified by its sense-pin voltage.
 // Grove AI, Portenta AI and Environmental modules have no sense pin wired,
 // so they are detected through the health API instead (see "Module health").
-#define LIGHT_MODULE          3100    //  2.5V
+#define LIGHT_MODULE          2500    //  2.0V (PCB divider)
 // (unused now - no sense pin on these modules)
 //#define GROVE_AI_MODULE       2500    //  2.0V
 //#define PORTENTA_AI_MODULE    1850    //  1.5V
@@ -42,8 +42,8 @@ static char *lines[SYSMON_MAX_LINES];
 
 #define ATTACHMENT_1        18
 #define ATTACHMENT_1_SENSE  17
-#define ATTACHMENT_2        12
-#define ATTACHMENT_2_SENSE  13
+#define ATTACHMENT_2        5
+#define ATTACHMENT_2_SENSE  4
 volatile uint8_t togglePin = 0;   // set from attachment detection (see updateTogglePin)
 bool ledState = false;
 
@@ -310,21 +310,6 @@ void systemStatus(){
   moduleStatus(msg, sizeof msg, "portenta", HM_PORTENTA);
   events.send(msg, "portentaHealth", millis());
 
-  // The page has a single "ai" slot: report whichever AI module was heard from last.
-  HealthModule ai = (modHealth[HM_PORTENTA].everSeen &&
-                     (!modHealth[HM_GROVE].everSeen ||
-                      (int32_t)(modHealth[HM_PORTENTA].lastSeen - modHealth[HM_GROVE].lastSeen) > 0))
-                    ? HM_PORTENTA : HM_GROVE;
-  moduleStatus(msg, sizeof msg, "ai", ai);
-  events.send(msg, "aiHealth", millis());
-
-  static uint32_t lastAiSent = 0;
-  if (aiDataMs && aiDataMs != lastAiSent) {
-    lastAiSent = aiDataMs;
-    snprintf(msg, sizeof msg, "dx: %.2f, dy: %.2f", (float)aiDeltaX, (float)aiDeltaY);
-    events.send(msg, "aiData", millis());
-  }
-
   sendEscState();
 
   snprintf(msg, sizeof msg, "temp: %d", getTemp());
@@ -362,7 +347,7 @@ static bool getFloatArg(AsyncWebServerRequest *request, const char *name, float 
   return false;
 }
  
-// AI module reports correction ~1/s:  /acc/ai/data?dx=1.5&dy=-0.8[&type=portenta][&port=1]
+// AI module reports correction ~1/s:  /acc/ai/data?dx=1.5&dy=-0.8[&w=40&h=32][&type=portenta][&port=1]
 // type defaults to grove; pass type=portenta when the Portenta is the sender.
 void aiData(AsyncWebServerRequest *request){
   float dx, dy;
@@ -373,6 +358,10 @@ void aiData(AsyncWebServerRequest *request){
   aiDeltaX = dx;
   aiDeltaY = dy;
   aiDataMs = millis();
+
+  // Optional bounding-box size (w, h), same pixel units as dx/dy
+  float bw = 0, bh = 0;
+  const bool hasBox = getFloatArg(request, "w", bw) && getFloatArg(request, "h", bh) && bw > 0 && bh > 0;
  
   // A data report also proves the module is alive
   HealthModule m = HM_GROVE;
@@ -381,7 +370,16 @@ void aiData(AsyncWebServerRequest *request){
     m = HM_PORTENTA;
   }
   markHealth(m, request);
- 
+
+  // Push the target to the web page right away so the marker on the camera image
+  // follows it (single line: no '\n' in an SSE event). Skipped when nobody is watching.
+  if (events.count() > 0) {
+    char msg[72];
+    if (hasBox) snprintf(msg, sizeof msg, "dx: %.1f, dy: %.1f, w: %.0f, h: %.0f", dx, dy, bw, bh);
+    else        snprintf(msg, sizeof msg, "dx: %.1f, dy: %.1f", dx, dy);
+    events.send(msg, "aiData", millis());
+  }
+
   // TODO: hand dx/dy to the flight controller here if it should act on them immediately
   request->send(200, "text/plain", "OK");
 }
