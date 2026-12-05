@@ -62,6 +62,9 @@ S = {
     # throttle
     "pilot": 0.0, "pilot_at": 0.0, "pilot_src": None, "limit": 70,
     "fs_thr": 0.0, "fs_zero_since": 0.0, "link": "OK", "applied": 0.0,
+    # dev mode (live PID tuning): same defaults and ranges as the firmware
+    "gains": {"roll": [1.6, 1.0, 0.35], "pitch": [1.6, 1.0, 0.35], "yaw": [0.0, 0.0, 0.5]},
+    "dlpf": 0.0, "trim": [0.0, 0.0], "saved": False, "saved_copy": None,
     # disarm reasons for the page
     "disarm_reason": "", "disarm_seq": 0,
 }
@@ -143,6 +146,72 @@ def pilot_loop():
         t = now()
         pilot_step(t - last)
         last = t
+
+
+# ---------------- dev mode: live PID tuning ----------------
+DEFAULT_GAINS = {"roll": [1.6, 1.0, 0.35], "pitch": [1.6, 1.0, 0.35], "yaw": [0.0, 0.0, 0.5]}
+
+
+def attitude(t):
+    return 1.5 * math.sin(t * 0.9), 1.0 * math.sin(t * 0.7 + 1)
+
+
+def dev_json():
+    t = now()
+    r, p = attitude(t)
+    g = S["gains"]
+    i_roll = 6 * math.sin(t / 5) if S["armed"] else 0.0
+    i_pitch = 3 * math.cos(t / 6) if S["armed"] else 0.0
+    d = {a: dict(zip(("kp", "ki", "kd"), g[a])) for a in ("roll", "pitch", "yaw")}
+    d.update(dlpf=S["dlpf"], trim={"roll": S["trim"][0], "pitch": S["trim"][1]},
+             i_us={"roll": round(i_roll, 1), "pitch": round(i_pitch, 1), "yaw": 0.0},
+             att={"roll": round(r - S["trim"][0], 2), "pitch": round(p - S["trim"][1], 2)},
+             yawOn=False, saved=S["saved"], armed=S["armed"])
+    return json.dumps(d)
+
+
+def dev_num(q, k):
+    if k not in q:
+        return None
+    try:
+        return float(q[k])
+    except ValueError:
+        return -1.0
+
+
+def dev_route(path, q):
+    """Returns (code, body) like the firmware's /dev handlers."""
+    if path == "/dev/pid" and "dlpf" in q:
+        v = dev_num(q, "dlpf")
+        if not (0 <= v <= 200):
+            return 409, "D filter must be 0..200 Hz"
+        S["dlpf"], S["saved"] = v, False
+    if path == "/dev/pid" and "axis" in q:
+        axes = {"rp": ("roll", "pitch"), "roll": ("roll",), "pitch": ("pitch",), "yaw": ("yaw",)}.get(q["axis"])
+        if not axes:
+            return 409, "axis must be roll, pitch, yaw or rp"
+        vals = [dev_num(q, k) for k in ("kp", "ki", "kd")]
+        if any(v is not None and not (0 <= v <= 20) for v in vals):
+            return 409, "gains must be 0..20"
+        for a in axes:
+            for i, v in enumerate(vals):
+                if v is not None:
+                    S["gains"][a][i] = v
+        S["saved"] = False
+        print("[mock] tune %s -> %s" % (q["axis"], S["gains"][axes[0]]))
+    if path == "/dev/level":
+        if S["armed"]:
+            return 409, "Disarm first"
+        r, p = attitude(now())
+        S["trim"], S["saved"] = [round(r, 2), round(p, 2)], False
+    if path == "/dev/save":
+        if S["armed"]:
+            return 409, "Disarm before saving (writing flash pauses the CPU briefly)"
+        S["saved_copy"], S["saved"] = json.dumps([S["gains"], S["dlpf"], S["trim"]]), True
+    if path == "/dev/defaults":
+        S["gains"] = json.loads(json.dumps(DEFAULT_GAINS))
+        S["dlpf"], S["trim"], S["saved"], S["saved_copy"] = 0.0, [0.0, 0.0], False, None
+    return 200, dev_json()
 
 
 # ---------------- simulated data ----------------
@@ -289,6 +358,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     S["light_mode"] = m
                     S["light_seq"] += 1
                 return self.send_body(200, str(m))
+        if p == "/dev/pid" and method == "GET":
+            return self.send_body(200, dev_json(), "application/json")
+        if p in ("/dev/pid", "/dev/ireset", "/dev/level", "/dev/save", "/dev/defaults") and method == "POST":
+            code, body = dev_route(p, q)
+            return self.send_body(code, body, "application/json" if code == 200 else "text/plain")
+        if p == "/mem":
+            return self.send_body(200, "free 151232 B, lowest 140000 B, largest block 110592 B, page 76000 B")
         if p == "/mock/disarm":
             disarm(q.get("reason", "mock failsafe"))
             return self.send_body(200, "ok")
