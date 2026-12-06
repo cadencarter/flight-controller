@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <vector>
 #include "flight_math.h"
@@ -68,7 +69,33 @@ static const Profile HEAVY = {"7 lb (~3.2 kg)", 2.9f, 3.4f, 0.14f, 0.23f, 0.5f, 
 
 struct Drone {
   float mass, l, I, kT[4], hoverCmd, tau, latency, cgRoll, cgPitch, mountRoll, mountPitch;
+  bool quad = false;     // quadratic prop thrust: T = tmax * u^2, u = throttle 0..1 (real props)
+  float tmax[4] = {0, 0, 0, 0}, tw = 0;
 };
+
+// F450 frame (450 mm motor-to-motor diagonal -> 159 mm from each motor to the roll/pitch
+// axis), 1045 props on 2212-class motors, 3.2 kg with payload. Thrust-to-weight `tw`
+// depends on the motors and battery: fixed per call so the effect can be read directly.
+static Drone makeF450(Rng &r, float tw, float massLo = 3.0f, float massHi = 3.4f, float tauLo = 0.05f, float tauHi = 0.09f) {
+  Drone d;
+  d.mass = r.range(massLo, massHi);
+  d.l = 0.159f;
+  // kg m^2: ~0.006 for the bare frame/motors/arms, plus the battery and payload in the
+  // middle (they add less inertia than their weight suggests: they sit near the axis)
+  d.I = 0.006f + (d.mass - 1.0f) * r.range(0.002f, 0.007f);
+  d.tau = r.range(tauLo, tauHi);          // 10" props spin up slower than small ones
+  d.latency = r.range(0.005f, 0.025f);
+  d.quad = true; d.tw = tw;
+  for (int i = 0; i < 4; i++) d.tmax[i] = tw * d.mass * G / 4 * (1 + 0.05f * fmaxf(-2, fminf(2, r.gauss())));
+  float tsum = d.tmax[0] + d.tmax[1] + d.tmax[2] + d.tmax[3];
+  d.hoverCmd = MIN_PWM + sqrtf(fminf(1.0f, d.mass * G / tsum)) * (ESC_FULL - MIN_PWM);
+  for (int i = 0; i < 4; i++) d.kT[i] = d.tmax[i] / (ESC_FULL - MIN_PWM);   // unused with quad
+  d.cgRoll = r.range(-0.025f, 0.025f) * d.mass * G;
+  d.cgPitch = r.range(-0.025f, 0.025f) * d.mass * G;
+  d.mountRoll = r.range(-1.5f, 1.5f);
+  d.mountPitch = r.range(-1.5f, 1.5f);
+  return d;
+}
 
 static Drone makeDrone(const Profile &p, Rng &r) {
   Drone d;
@@ -104,7 +131,7 @@ static Result fly(const Drone &d, const Settings &s, uint64_t noiseSeed) {
   float ang[2] = {0, 0}, rate[2] = {0, 0}, thrust[4] = {0, 0, 0, 0}, vel[2] = {0, 0};
   bool airborne = false;
   float kTavg = (d.kT[0] + d.kT[1] + d.kT[2] + d.kT[3]) / 4;
-  float hoverCmd = MIN_PWM + d.mass * G / 4 / kTavg;          // what the pilot holds once airborne
+  float hoverCmd = d.quad ? d.hoverCmd : MIN_PWM + d.mass * G / 4 / kTavg;   // what the pilot holds once airborne
   float base = ARMED_IDLE_PWM;
   std::deque<float> q;
   int delaySteps = std::max(1, (int)lroundf(d.latency / DT));
@@ -133,7 +160,9 @@ static Result fly(const Drone &d, const Settings &s, uint64_t noiseSeed) {
     for (int i = 0; i < 4; i++) {
       float cmd = fminf(m.m[i], ESC_FULL);
       if (m.m[i] > ESC_FULL) sat = true;
-      thrust[i] += (fmaxf(0, (cmd - MIN_PWM) * d.kT[i]) - thrust[i]) * (DT / d.tau);
+      float u = fmaxf(0, (cmd - MIN_PWM) / (ESC_FULL - MIN_PWM));
+      float tgt = d.quad ? d.tmax[i] * u * u : fmaxf(0, (cmd - MIN_PWM) * d.kT[i]);
+      thrust[i] += (tgt - thrust[i]) * (DT / d.tau);
       tot += thrust[i];
     }
     if (!airborne && tot > d.mass * G) airborne = true;
@@ -202,7 +231,9 @@ static void table(const Profile &p, const std::vector<Drone> &ds, const Settings
   }
 }
 
-int main() {
+int main(int argc, char **argv) {
+  // `./flight_sim 5lb` runs only the 5 lb F450 section (the full run takes several minutes)
+  const bool only5 = argc > 1 && !strcmp(argv[1], "5lb");
   const fm::PIDGains cur = {1.6f, 1.0f, 0.35f, 0.0f}, stiff = {3.0f, 2.5f, 0.6f, 0.0f};
   const fm::PIDState oldSt = {0, 60, 250, 10, 30}, newSt = {0, 100, 250, 25, 0};
   Settings cfg[] = {
@@ -218,6 +249,7 @@ int main() {
   for (int i = 0; i < N; i++) small.push_back(makeDrone(SMALL, a));
   for (int i = 0; i < N; i++) heavy.push_back(makeDrone(HEAVY, b));
 
+  if (!only5) {
   table(SMALL, small, cfg, 4);
   table(HEAVY, heavy, cfg, 4);
 
@@ -247,6 +279,76 @@ int main() {
     printf("\n");
   }
 
+  // ---- The real frame: F450 + 1045 props at ~3.2 kg, by thrust-to-weight ----
+  // 2212 920-1000 KV + 1045: ~0.85 kg max thrust per motor on 3S, ~1.15 kg on 4S
+  // -> at 3.2 kg, thrust-to-weight ~1.05 (3S) to ~1.45 (4S). Builders aim for >= 2.
+  printf("\n== F450 (159 mm motor-to-axis), 1045 props, 3.0-3.4 kg, 200 drones per row ==\n");
+  printf("thrust/wt  hover thr | gains 1.6/1/.35        | gains 3.5/2.8/1.0      | gains 5/4/1.5\n");
+  printf("                     | snowball  lean p95     | snowball  lean p95     | snowball  lean p95\n");
+  for (float tw : {1.1f, 1.3f, 1.5f, 1.8f, 2.2f, 2.8f}) {
+    std::vector<Drone> f; Rng fr(77);
+    for (int i = 0; i < 200; i++) f.push_back(makeF450(fr, tw));
+    printf("   %.1f      %4.0f %%   |", tw, sqrtf(1 / tw) * 100);
+    for (auto g : {fm::PIDGains{1.6f, 1.0f, 0.35f, 0}, fm::PIDGains{3.5f, 2.8f, 1.0f, 0}, fm::PIDGains{5.0f, 4.0f, 1.5f, 0}}) {
+      Settings s = {"", g, newSt}; Summary r = run(f, s, 3000);
+      printf("  %3d %%   %5.1f deg     |", r.div * 100 / (int)f.size(), r.leanP95);
+    }
+    printf("\n");
+  }
+
+  // Best gains depend on thrust-to-weight: more thrust per count = the same gains act
+  // stiffer. Sweep per T/W (ki = 0.8 kp), mark the most robust combo.
+  printf("\nF450 gain sweep per thrust-to-weight (200 drones each): snowball %% / lean p95 deg / wobble p95 deg/s\n");
+  const float fkp[] = {1.0f, 1.6f, 2.5f, 3.5f}, fkd[] = {0.35f, 0.6f, 1.0f, 1.5f};
+  for (float tw : {1.3f, 1.5f, 1.8f, 2.2f}) {
+    std::vector<Drone> f; Rng fr(77);
+    for (int i = 0; i < 200; i++) f.push_back(makeF450(fr, tw));
+    printf("T/W %.1f (hover ~%.0f %%)\n        ", tw, sqrtf(1 / tw) * 100);
+    for (float kd : fkd) printf("    kd %-4.2f        ", kd);
+    printf("\n");
+    float bestScore = 1e9, bkp = 0, bkd = 0;
+    for (float kp : fkp) {
+      printf("kp %-4.1f ", kp);
+      for (float kd : fkd) {
+        Settings s = {"", {kp, 0.8f * kp, kd, 0.0f}, newSt};
+        Summary r = run(f, s, 3000);
+        printf("  %3d%% %4.1f %5.1f  ", r.div * 100 / (int)f.size(), r.leanP95, r.rateRmsP95);
+        float score = r.div * 10.0f + r.leanP95 + 0.2f * r.rateRmsP95;
+        if (score < bestScore) { bestScore = score; bkp = kp; bkd = kd; }
+      }
+      printf("\n");
+    }
+    printf("  -> best here: kp %.1f ki %.1f kd %.2f\n", bkp, 0.8f * bkp, bkd);
+  }
+
+  }   // !only5
+
+  // ---- 5 lb (the likely weight): 2.1-2.4 kg, 3S (T/W ~1.5) and 4S (T/W ~2.0) ----
+  // Motor response is the biggest unknown, so every row is run with quick (30-50 ms) and
+  // slow (60-90 ms) motors; gains that hold in both are the ones to trust.
+  printf("\n== F450, 5 lb (2.1-2.4 kg), 1045 props: snowball %% / lean p95 deg / wobble p95 deg/s, ki = 0.8 kp ==\n");
+  struct Case { const char *name; float tw, tauLo, tauHi; };
+  Case cases[] = {{"3S (T/W 1.5), quick motors", 1.5f, 0.03f, 0.05f}, {"3S (T/W 1.5), slow motors", 1.5f, 0.06f, 0.09f},
+                  {"4S (T/W 2.0), quick motors", 2.0f, 0.03f, 0.05f}, {"4S (T/W 2.0), slow motors", 2.0f, 0.06f, 0.09f}};
+  const float k5p[] = {1.6f, 2.0f, 2.5f, 3.0f}, k5d[] = {0.35f, 0.45f, 0.6f, 0.8f};
+  for (auto &cs : cases) {
+    std::vector<Drone> f; Rng fr(55);
+    for (int i = 0; i < 200; i++) f.push_back(makeF450(fr, cs.tw, 2.1f, 2.4f, cs.tauLo, cs.tauHi));
+    printf("%s\n        ", cs.name);
+    for (float kd : k5d) printf("    kd %-4.2f        ", kd);
+    printf("\n");
+    for (float kp : k5p) {
+      printf("kp %-4.1f ", kp);
+      for (float kd : k5d) {
+        Settings s = {"", {kp, 0.8f * kp, kd, 0.0f}, newSt};
+        Summary r = run(f, s, 4000);
+        printf("  %3d%% %4.1f %5.1f  ", r.div * 100 / (int)f.size(), r.leanP95, r.rateRmsP95);
+      }
+      printf("\n");
+    }
+  }
+
+  if (only5) return 0;
   // The worst heavy drone for the old settings, tilt every 2 s
   int worst = 0; float wl = -1;
   for (int i = 0; i < N; i++) { Result r = fly(heavy[i], cfg[0], 1000 + i); if (r.leanLast10 > wl) { wl = r.leanLast10; worst = i; } }
