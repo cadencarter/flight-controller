@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F450 Flight Sim</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface-1: #ffffff; --surface-2: #f2f2f2;
+  --text-primary: #191919; --text-secondary: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --series-1: #257de0; --accent: #257de0;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --shade: rgba(11,11,11,0.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --surface-2: #222222;
+    --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --accent: #338ced; --shade: rgba(255,255,255,0.06);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface-1: #191919; --surface-2: #222222;
+  --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --series-1: #338ced; --accent: #338ced; --shade: rgba(255,255,255,0.06);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text-primary); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+h2 { font-size: 15px; font-weight: 600; margin: 0 0 2px; }
+.sub, .note { color: var(--text-secondary); font-size: 13px; margin: 0; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-top: 16px; }
+.controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px 24px; }
+.ctl label, .ctl .lbl { display: block; font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+.ctl b { font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.weight { grid-column: 1 / -1; }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+.scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-secondary); }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: transparent; color: var(--text-secondary); padding: 6px 14px; font: inherit; font-size: 13px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--surface-2); color: var(--text-primary); font-weight: 600; }
+.gains { display: flex; gap: 8px; }
+.gains input, select { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-primary); font: inherit; font-size: 14px; font-variant-numeric: tabular-nums; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 16px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+.tile .k { font-size: 12px; color: var(--text-secondary); }
+.tile .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.25; }
+.tile .h { font-size: 12px; color: var(--text-secondary); }
+.verdict .v { font-size: 18px; display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; flex: none; display: inline-grid; place-items: center; font-size: 9px; color: #0b0b0b; font-weight: 700; }
+.chart { position: relative; margin-top: 10px; }
+.chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+.chart text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.15); white-space: nowrap; display: none; }
+.tip b { font-variant-numeric: tabular-nums; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 760px) { .row2 { grid-template-columns: 1fr; } }
+.btn { border: 1px solid var(--border); background: var(--surface-2); color: var(--text-primary); border-radius: 8px; padding: 7px 14px; font: inherit; font-size: 13px; cursor: pointer; }
+.btn:disabled { opacity: .5; cursor: default; }
+.head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; margin-top: 8px; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--text-secondary); font-weight: 600; font-size: 12px; }
+details summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; margin-top: 10px; }
+#status { min-height: 1.5em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>F450 flight sim</h1>
+  <p class="sub">F450 frame · 2212 920KV · 30 A ESCs · 1045 props · the firmware's control code, simulated over many slightly different builds. Same model as <code>test/flight_sim.cpp</code>.</p>
+
+  <section class="card" aria-label="Settings">
+    <div class="controls">
+      <div class="ctl weight">
+        <label for="w">All-up weight (with battery and payload): <b id="wv">5.0 lb</b></label>
+        <input id="w" type="range" min="2" max="10" step="0.1" value="5">
+        <div class="scale"><span>2 lb · bare frame + battery</span><span>5 lb</span><span>10 lb · stress test</span></div>
+      </div>
+      <div class="ctl">
+        <span class="lbl">Battery</span>
+        <div class="seg" role="group" aria-label="Battery">
+          <button type="button" data-batt="3s" aria-pressed="true">3S</button><button type="button" data-batt="4s" aria-pressed="false">4S</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <label for="cg">Payload off centre (worst case): <b id="cgv">2.5 cm</b></label>
+        <input id="cg" type="range" min="0" max="4" step="0.5" value="2.5">
+      </div>
+      <div class="ctl">
+        <span class="lbl">Roll/pitch gains (kp / ki / kd)</span>
+        <div class="gains">
+          <input id="kp" type="number" step="0.1" min="0" max="20" value="2.5" aria-label="kp">
+          <input id="ki" type="number" step="0.1" min="0" max="20" value="2.0" aria-label="ki">
+          <input id="kd" type="number" step="0.05" min="0" max="20" value="0.6" aria-label="kd">
+        </div>
+      </div>
+      <div class="ctl">
+        <label for="cap">Throttle cap (slider 100 %)</label>
+        <select id="cap"><option value="100" selected>100 % (firmware default)</option><option value="90">90 %</option><option value="70">70 % (old default)</option></select>
+      </div>
+      <div class="ctl">
+        <label for="n">Builds per run</label>
+        <select id="n"><option value="50">50 (fast)</option><option value="100" selected>100</option><option value="200">200 (slower)</option></select>
+      </div>
+    </div>
+  </section>
+
+  <p id="status" class="note" role="status" aria-live="polite"></p>
+
+  <div class="tiles" aria-label="Results at this weight">
+    <div class="tile verdict"><div class="k">Verdict</div><div class="v" id="t-verdict">—</div></div>
+    <div class="tile"><div class="k">Thrust-to-weight</div><div class="v" id="t-tw">—</div><div class="h">builders aim for 2 or more</div></div>
+    <div class="tile"><div class="k">Hover throttle</div><div class="v" id="t-hover">—</div><div class="h">room left to correct</div></div>
+    <div class="tile"><div class="k">Snowball (tilt past 45°)</div><div class="v" id="t-snow">—</div><div class="h" id="t-nolift">of builds</div></div>
+    <div class="tile"><div class="k">Lean after 30 s</div><div class="v" id="t-lean">—</div><div class="h">95th percentile</div></div>
+    <div class="tile"><div class="k">Wobble</div><div class="v" id="t-wob">—</div><div class="h">95th pct, °/s RMS · &gt;60 = shaking</div></div>
+  </div>
+
+  <section class="card">
+    <h2>Tilt after takeoff (simulated)</h2>
+    <p class="note">24 of the simulated builds, hands-off hover with gusts every 2 s. Level is 0°; past the dashed line it is snowballing.</p>
+    <div class="chart" id="c-trace"></div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <div><h2>Across weights (simulated)</h2><p class="note">2–10 lb in 0.5 lb steps with the settings above. The marker is the slider's weight.</p></div>
+      <button class="btn" id="sweep" type="button">Run weight sweep</button>
+    </div>
+    <div class="row2">
+      <div><h2 style="margin-top:12px;font-size:13px">Snowball rate</h2><div class="chart" id="c-snow"></div></div>
+      <div><h2 style="margin-top:12px;font-size:13px">Lean after 30 s (95th percentile)</h2><div class="chart" id="c-lean"></div></div>
+    </div>
+    <details><summary>Table</summary><table id="tbl"><thead><tr><th>Weight</th><th>Thrust/weight</th><th>Hover</th><th>Can't lift off</th><th>Snowball</th><th>Lean p95</th><th>Wobble p95</th></tr></thead><tbody></tbody></table></details>
+  </section>
+
+  <section class="card">
+    <h2>What this is (and isn't)</h2>
+    <p class="note">Each build gets random flaws: payload/CG offset, ±5 % motor-to-motor thrust, motor response 30–60 ms, sensor delay 5–25 ms, an untrimmed IMU (±1.5°), gyro noise and gusts. It takes off from the ground and hovers hands-off for 30 s, flown by the firmware's PID (I zone 25°, I limit 100), mixer, throttle slew and liftoff I-gating. Thrust: ~0.83 kg per motor at full throttle on 3S, ~1.15 kg on 4S, rising with throttle². It is a model of a typical F450 build, not a measurement of yours: use it to compare settings and weights, then confirm tethered.</p>
+  </section>
+</main>
+
+<script>
+// ==SIM== (also run by tools/flight_sim_check.js against test/flight_sim.cpp)
+const SIM = (() => {
+  const MIN = 1138, IDLE = 1178, MAXP = 2512, ESC = 2048, SLEW = 400, IMIN = 1325;
+  const TILT = 75, TILT_S = 0.25, DT = 0.005, R2D = 57.2957795, G = 9.81, L = 0.159;
+  function rng(seed) {   // mulberry32
+    let a = seed >>> 0;
+    const u = () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    return { u, range: (lo, hi) => lo + (hi - lo) * u(), gauss: () => { const x = Math.max(u(), 1e-7), y = u(); return Math.sqrt(-2 * Math.log(x)) * Math.cos(6.2831853 * y); } };
+  }
+  const clampf = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
+  const approach = (c, t, s) => c < t ? (c + s > t ? t : c + s) : (c - s < t ? t : c - s);
+  // fm::pidUpdate (flight_math.h)
+  function pid(error, rate, dt, integrate, g, s) {
+    s.dRate = rate;   // dLpfHz = 0 (firmware default)
+    const pd = g.kp * error - g.kd * s.dRate;
+    const unwinding = (s.integral > 0 && error < 0) || (s.integral < 0 && error > 0);
+    const growOk = (s.iZone <= 0 || Math.abs(error) < s.iZone) && (s.iRelax <= 0 || Math.abs(rate) < s.iRelax);
+    if (integrate && g.ki > 0 && (unwinding || growOk)) {
+      const iMax = s.iLimit / g.ki;
+      const next = clampf(s.integral + error * dt, -iMax, iMax);
+      const outNext = pd + g.ki * next;
+      const saturated = Math.abs(outNext) > s.outLimit;
+      const backOff = (error > 0) !== (outNext > 0);
+      if (!saturated || backOff) s.integral = next;
+    }
+    return clampf(pd + g.ki * s.integral, -s.outLimit, s.outLimit);
+  }
+  // fm::mixQuadX (flight_math.h), yaw 0. Order FL, FR, RL, RR.
+  function mix(t, r, p, lo, hi) {
+    const c = [r + p, -r + p, r - p, -r - p];
+    let cmax = Math.max(...c), cmin = Math.min(...c);
+    const span = cmax - cmin, range = hi - lo;
+    if (span > range && span > 0) { const k = range / span; for (let i = 0; i < 4; i++) c[i] *= k; cmax *= k; cmin *= k; }
+    if (t + cmax > hi) t = hi - cmax;
+    if (t + cmin < lo) t = lo - cmin;
+    return c.map(v => clampf(t + v, lo, hi));
+  }
+  function makeDrone(seed, massKg, thrustKg, cgM) {
+    const r = rng(seed);
+    const d = {};
+    d.mass = massKg * r.range(0.98, 1.02);
+    d.I = 0.006 + (d.mass - 1.0) * r.range(0.002, 0.007);
+    d.tau = r.range(0.03, 0.06);
+    d.latency = r.range(0.005, 0.025);
+    d.tmax = [0, 1, 2, 3].map(() => thrustKg * G * (1 + 0.05 * clampf(r.gauss(), -2, 2)));
+    const tsum = d.tmax.reduce((a, b) => a + b, 0);
+    d.canHover = d.mass * G < tsum;
+    d.hoverCmd = MIN + Math.sqrt(Math.min(1, d.mass * G / tsum)) * (ESC - MIN);
+    d.cgRoll = r.range(-cgM, cgM) * d.mass * G;
+    d.cgPitch = r.range(-cgM, cgM) * d.mass * G;
+    d.mountRoll = r.range(-1.5, 1.5);
+    d.mountPitch = r.range(-1.5, 1.5);
+    return d;
+  }
+  function fly(d, gains, capPct, seed, wantTrace) {
+    const r = rng(seed);
+    const st = () => ({ integral: 0, iLimit: 100, outLimit: 250, iZone: 25, iRelax: 0, dRate: 0 });
+    const rs = st(), ps = st();
+    const ang = [0, 0], rate = [0, 0], thrust = [0, 0, 0, 0];
+    let airborne = false, base = IDLE, tiltOver = 0, sumLean = 0, sumR2 = 0, nLast = 0, maxTilt = 0;
+    const capMax = IDLE + capPct / 100 * (ESC - IDLE);
+    const q = [], delay = Math.max(1, Math.round(d.latency / DT));
+    const gustMax = 0.3 * d.mass * L, T = 32;
+    const res = { diverged: false, failsafe: false, trace: wantTrace ? [] : null };
+    for (let k = 0; k * DT < T; k++) {
+      const t = k * DT;
+      q.push([ang[0] * R2D + d.mountRoll + 0.2 * r.gauss(), ang[1] * R2D + d.mountPitch + 0.2 * r.gauss(),
+              rate[0] * R2D + 2.0 * r.gauss(), rate[1] * R2D + 2.0 * r.gauss()]);
+      while (q.length > delay) q.shift();
+      const m = q[0];
+      const want = t < 0.5 ? IDLE : (airborne ? d.hoverCmd : d.hoverCmd + 60);
+      base = approach(base, Math.min(want, capMax), SLEW * DT);
+      const integrate = base >= IMIN;
+      const ro = pid(-m[0], m[2], DT, integrate, gains, rs);
+      const po = pid(-m[1], m[3], DT, integrate, gains, ps);
+      const out = mix(base, ro, po, IDLE, MAXP);
+      let tot = 0;
+      for (let i = 0; i < 4; i++) {
+        const u = Math.max(0, (Math.min(out[i], ESC) - MIN) / (ESC - MIN));
+        thrust[i] += (d.tmax[i] * u * u - thrust[i]) * (DT / d.tau);
+        tot += thrust[i];
+      }
+      if (!airborne && tot > d.mass * G) airborne = true;
+      if (airborne) {
+        const gust = [0, 0];
+        if (t % 2 < 0.15 && t > 3) { const gr = rng(seed * 977 + Math.floor(t / 2)); gust[0] = gr.range(-gustMax, gustMax); gust[1] = gr.range(-gustMax, gustMax); }
+        const rollT = ((thrust[0] + thrust[2]) - (thrust[1] + thrust[3])) * L;
+        const pitchT = ((thrust[0] + thrust[1]) - (thrust[2] + thrust[3])) * L;
+        const acc = [(rollT - d.cgRoll + gust[0]) / d.I, (pitchT - d.cgPitch + gust[1]) / d.I];
+        for (let a = 0; a < 2; a++) { rate[a] += acc[a] * DT; ang[a] += rate[a] * DT; }
+      }
+      const tilt = Math.hypot(ang[0], ang[1]) * R2D;
+      maxTilt = Math.max(maxTilt, tilt);
+      if (res.trace && k % 50 === 0) res.trace.push(Math.min(tilt, 90));
+      if (Math.abs(ang[0] * R2D) > TILT || Math.abs(ang[1] * R2D) > TILT) tiltOver += DT; else tiltOver = 0;
+      if (tiltOver > TILT_S) { res.failsafe = res.diverged = true; break; }
+      if (tilt > 45) res.diverged = true;
+      if (t > T - 10) { sumLean += tilt; sumR2 += (rate[0] ** 2 + rate[1] ** 2) * R2D * R2D; nLast++; }
+    }
+    if (res.trace && res.failsafe) while (res.trace.length < T / 0.25) res.trace.push(90);   // cut by the failsafe: stays down
+    res.noLiftoff = !airborne;
+    res.lean = res.failsafe ? 90 : (nLast ? sumLean / nLast : 0);
+    res.wobble = nLast ? Math.sqrt(sumR2 / nLast) : 0;
+    res.maxTilt = maxTilt;
+    return res;
+  }
+  const pct = (v, p) => { const s = [...v].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.round(p * (s.length - 1)))]; };
+  // One weight: n builds. Builds that can't lift off are reported apart from the flight numbers.
+  function evaluate({ lb, batt, gains, cgCm, capPct, n, traces = 0 }) {
+    const thrustKg = batt === "4s" ? 1.15 : 0.83, m0 = lb * 0.4536;
+    const out = { lb, tw: 4 * thrustKg / m0, hoverPct: 0, noLiftPct: 0, snowballPct: NaN, leanP95: NaN, wobbleP95: NaN, traces: [] };
+    out.hoverPct = out.tw > 1 ? Math.sqrt(1 / out.tw) * 100 : NaN;
+    const lean = [], wob = []; let noLift = 0, snow = 0;
+    for (let i = 0; i < n; i++) {
+      const d = makeDrone(1000 + i, m0, thrustKg, cgCm / 100);
+      const r = fly(d, gains, capPct, 6000 + i, i < traces);
+      if (r.trace) out.traces.push(r.noLiftoff ? null : r.trace);
+      if (r.noLiftoff) { noLift++; continue; }
+      snow += r.diverged; lean.push(r.lean); wob.push(r.wobble);
+    }
+    out.noLiftPct = 100 * noLift / n;
+    if (lean.length) { out.snowballPct = 100 * snow / lean.length; out.leanP95 = pct(lean, 0.95); out.wobbleP95 = pct(wob, 0.95); }
+    return out;
+  }
+  return { evaluate };
+})();
+// ==/SIM==
+if (typeof module !== "undefined") module.exports = SIM;
+</script>
+
+<script>
+(() => {
+  if (typeof document === "undefined") return;
+  const $ = id => document.getElementById(id);
+  const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  let batt = "3s", runId = 0, sweepData = null;
+
+  const settings = () => ({
+    lb: +$("w").value, batt, cgCm: +$("cg").value, capPct: +$("cap").value, n: +$("n").value,
+    gains: { kp: +$("kp").value || 0, ki: +$("ki").value || 0, kd: +$("kd").value || 0, dLpfHz: 0 },
+  });
+  const fmt = (v, d = 0, unit = "") => isFinite(v) ? v.toFixed(d) + unit : "—";
+
+  // ---------- SVG helpers ----------
+  const NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, parent) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+  function frame(host, { W, H, x0, x1, y0, y1, xTicks, yTicks, xFmt, yFmt, xLabel }) {
+    host.innerHTML = "";
+    const P = { l: 40, r: 12, t: 10, b: 30 };
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" }, host);
+    const sx = x => P.l + (x - x0) / (x1 - x0) * (W - P.l - P.r);
+    const sy = y => H - P.b - (y - y0) / (y1 - y0) * (H - P.t - P.b);
+    for (const y of yTicks) {
+      el("line", { x1: P.l, x2: W - P.r, y1: sy(y), y2: sy(y), stroke: y === y0 ? css("--axis") : css("--grid"), "stroke-width": 1 }, svg);
+      const t = el("text", { x: P.l - 6, y: sy(y) + 4, "text-anchor": "end" }, svg); t.textContent = yFmt(y);
+    }
+    for (const x of xTicks) { const t = el("text", { x: sx(x), y: H - P.b + 16, "text-anchor": "middle" }, svg); t.textContent = xFmt(x); }
+    if (xLabel) { const t = el("text", { x: W - P.r, y: H - 2, "text-anchor": "end" }, svg); t.textContent = xLabel; }
+    const tip = document.createElement("div"); tip.className = "tip"; host.appendChild(tip);
+    return { svg, sx, sy, P, W, H, tip };
+  }
+  function hover(f, onMove) {
+    const hit = el("rect", { x: f.P.l, y: f.P.t, width: f.W - f.P.l - f.P.r, height: f.H - f.P.t - f.P.b, fill: "transparent" }, f.svg);
+    const cross = el("line", { y1: f.P.t, y2: f.H - f.P.b, stroke: css("--axis"), "stroke-width": 1, visibility: "hidden" }, f.svg);
+    const move = ev => {
+      const box = f.svg.getBoundingClientRect(), x = (ev.clientX - box.left) / box.width * f.W;
+      const r = onMove(x); if (!r) return;
+      cross.setAttribute("x1", r.x); cross.setAttribute("x2", r.x); cross.setAttribute("visibility", "visible");
+      f.tip.innerHTML = r.html; f.tip.style.display = "block";
+      const px = r.x / f.W * box.width, tw = f.tip.offsetWidth;
+      f.tip.style.left = Math.max(0, Math.min(box.width - tw, px + 12)) + "px"; f.tip.style.top = "4px";
+    };
+    hit.addEventListener("pointermove", move); hit.addEventListener("pointerdown", move);
+    hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); f.tip.style.display = "none"; });
+  }
+
+  // ---------- tilt traces ----------
+  let lastTraces = null, wasNarrow = null;
+  addEventListener("resize", () => {
+    const n = $("c-trace").clientWidth < 560;
+    if (lastTraces && n !== wasNarrow) drawTraces(lastTraces);
+    wasNarrow = n;
+  });
+  function drawTraces(res) {
+    lastTraces = res;
+    const tr = res.traces.filter(Boolean), narrow = $("c-trace").clientWidth < 560;   // phones: fewer, larger-scale ticks
+    const f = frame($("c-trace"), { W: narrow ? 380 : 760, H: narrow ? 260 : 250, x0: 0, x1: 32, y0: 0, y1: 90, xTicks: narrow ? [0, 8, 16, 24, 32] : [0, 4, 8, 12, 16, 20, 24, 28, 32], yTicks: [0, 15, 30, 45, 60, 75, 90], xFmt: x => x + " s", yFmt: y => y + "°" });
+    el("line", { x1: f.sx(0), x2: f.sx(32), y1: f.sy(45), y2: f.sy(45), stroke: css("--text-secondary"), "stroke-width": 1, "stroke-dasharray": "4 4" }, f.svg);
+    const lbl = el("text", { x: f.sx(32) - 4, y: f.sy(45) - 5, "text-anchor": "end" }, f.svg); lbl.textContent = "snowball (45°)";
+    if (!tr.length) { const t = el("text", { x: f.W / 2, y: f.H / 2, "text-anchor": "middle" }, f.svg); t.textContent = "Can't lift off at this weight"; return; }
+    for (const s of tr) el("polyline", { points: s.map((v, i) => `${f.sx(i * 0.25).toFixed(1)},${f.sy(v).toFixed(1)}`).join(" "), fill: "none", stroke: css("--series-1"), "stroke-width": 1.5, "stroke-opacity": 0.4, "stroke-linejoin": "round" }, f.svg);
+    hover(f, x => {
+      const i = Math.max(0, Math.min(tr[0].length - 1, Math.round(((x - f.P.l) / (f.W - f.P.l - f.P.r)) * 32 / 0.25)));
+      const col = tr.map(s => s[i]).sort((a, b) => a - b);
+      return { x: f.sx(i * 0.25), html: `t = <b>${(i * 0.25).toFixed(1)} s</b><br>median tilt <b>${col[col.length >> 1].toFixed(1)}°</b> · worst <b>${col[col.length - 1].toFixed(1)}°</b>` };
+    });
+  }
+
+  // ---------- weight sweep ----------
+  function drawSweep() {
+    const cur = +$("w").value;
+    const mk = (id, key, y1, yTicks, yFmt) => {
+      const f = frame($(id), { W: 380, H: 220, x0: 2, x1: 10, y0: 0, y1, xTicks: [2, 4, 6, 8, 10], yTicks, xFmt: x => x + " lb", yFmt });
+      if (!sweepData) { const t = el("text", { x: f.W / 2, y: f.H / 2, "text-anchor": "middle" }, f.svg); t.textContent = "Run the sweep to fill this in"; return; }
+      // shade the weights where most builds can't lift off
+      const nl = sweepData.filter(r => r.noLiftPct >= 50);
+      if (nl.length) {
+        const xa = f.sx(nl[0].lb - 0.25), xb = f.sx(10);
+        el("rect", { x: xa, y: f.P.t, width: xb - xa, height: f.H - f.P.t - f.P.b, fill: css("--shade") }, f.svg);
+        const t = el("text", { x: (xa + xb) / 2, y: f.P.t + 14, "text-anchor": "middle" }, f.svg); t.textContent = "won't lift off";
+      }
+      el("line", { x1: f.sx(cur), x2: f.sx(cur), y1: f.P.t, y2: f.H - f.P.b, stroke: css("--text-primary"), "stroke-width": 1, "stroke-dasharray": "2 3" }, f.svg);
+      const pts = sweepData.filter(r => isFinite(r[key]) && r.noLiftPct < 50);
+      el("polyline", { points: pts.map(r => `${f.sx(r.lb)},${f.sy(Math.min(r[key], y1))}`).join(" "), fill: "none", stroke: css("--series-1"), "stroke-width": 2, "stroke-linejoin": "round" }, f.svg);
+      for (const r of pts) el("circle", { cx: f.sx(r.lb), cy: f.sy(Math.min(r[key], y1)), r: 4, fill: css("--series-1"), stroke: css("--surface-1"), "stroke-width": 2 }, f.svg);
+      hover(f, x => {
+        const lb = 2 + (x - f.P.l) / (f.W - f.P.l - f.P.r) * 8;
+        const r = sweepData.reduce((a, b) => Math.abs(b.lb - lb) < Math.abs(a.lb - lb) ? b : a);
+        const body = r.noLiftPct >= 50 ? `${fmt(r.noLiftPct)} % can't lift off` : `snowball <b>${fmt(r.snowballPct)} %</b> · lean <b>${fmt(r.leanP95, 1)}°</b>`;
+        return { x: f.sx(r.lb), html: `<b>${r.lb.toFixed(1)} lb</b> · T/W ${r.tw.toFixed(2)}<br>${body}` };
+      });
+    };
+    mk("c-snow", "snowballPct", 100, [0, 25, 50, 75, 100], y => y + "%");
+    mk("c-lean", "leanP95", 90, [0, 15, 30, 45, 60, 75, 90], y => y + "°");
+    const tb = $("tbl").tBodies[0];
+    tb.innerHTML = sweepData ? sweepData.map(r => `<tr><td>${r.lb.toFixed(1)} lb</td><td>${r.tw.toFixed(2)}</td><td>${fmt(r.hoverPct, 0, " %")}</td><td>${fmt(r.noLiftPct, 0, " %")}</td><td>${fmt(r.snowballPct, 0, " %")}</td><td>${fmt(r.leanP95, 1, "°")}</td><td>${fmt(r.wobbleP95, 0, " °/s")}</td></tr>`).join("") : "";
+  }
+
+  // ---------- verdict ----------
+  function verdict(r) {
+    if (r.noLiftPct >= 50) return ["critical", "!", "Can't lift off"];
+    if (r.snowballPct > 10 || r.noLiftPct > 0) return ["critical", "!", "Unflyable: snowballs"];
+    if (r.wobbleP95 > 60) return ["serious", "~", "Shakes: gains too stiff"];
+    if (r.snowballPct > 1 || r.leanP95 > 5) return ["warning", "!", "Marginal"];
+    return ["good", "✓", "Holds level"];
+  }
+  function showTiles(r) {
+    const [lvl, icon, text] = verdict(r);
+    $("t-verdict").innerHTML = `<span class="dot" style="background:var(--${lvl})" aria-hidden="true">${icon}</span>${text}`;
+    $("t-tw").textContent = r.tw.toFixed(2);
+    $("t-hover").textContent = isFinite(r.hoverPct) ? r.hoverPct.toFixed(0) + " %" : "over 100 %";
+    $("t-snow").textContent = fmt(r.snowballPct, 0, " %");
+    $("t-nolift").textContent = r.noLiftPct > 0 ? `of the ones that took off · ${r.noLiftPct.toFixed(0)} % couldn't` : "of builds";
+    $("t-lean").textContent = fmt(r.leanP95, 1, "°");
+    $("t-wob").textContent = fmt(r.wobbleP95, 0);
+  }
+
+  // ---------- runs ----------
+  const tick = () => new Promise(r => setTimeout(r, 0));
+  async function run() {
+    const id = ++runId, s = settings();
+    $("wv").textContent = `${s.lb.toFixed(1)} lb (${(s.lb * 0.4536).toFixed(2)} kg)`;
+    $("cgv").textContent = `${s.cgCm.toFixed(1)} cm`;
+    $("status").textContent = `Simulating ${s.n} builds at ${s.lb.toFixed(1)} lb…`;
+    await tick(); if (id !== runId) return;
+    const t0 = performance.now();
+    const r = SIM.evaluate({ ...s, traces: 24 });
+    if (id !== runId) return;
+    showTiles(r); drawTraces(r); drawSweep();
+    $("status").textContent = `${s.n} builds at ${s.lb.toFixed(1)} lb on ${s.batt.toUpperCase()} · ${(performance.now() - t0).toFixed(0)} ms` + (sweepData ? "" : " · run the weight sweep to see 2–10 lb");
+  }
+  let deb = 0;
+  const schedule = () => { clearTimeout(deb); deb = setTimeout(run, 180); };
+  async function sweep() {
+    const s = settings(), out = [];
+    $("sweep").disabled = true;
+    for (let lb = 2; lb <= 10.001; lb += 0.5) {
+      $("status").textContent = `Weight sweep: ${lb.toFixed(1)} lb…`;
+      await tick();
+      out.push(SIM.evaluate({ ...s, lb, n: Math.min(s.n, 100) }));
+    }
+    sweepData = out; $("sweep").disabled = false;
+    drawSweep(); $("status").textContent = `Weight sweep done (${Math.min(s.n, 100)} builds per weight, ${s.batt.toUpperCase()}, gains ${s.gains.kp} / ${s.gains.ki} / ${s.gains.kd}).`;
+  }
+
+  $("w").addEventListener("input", () => { $("wv").textContent = `${(+$("w").value).toFixed(1)} lb (${(+$("w").value * 0.4536).toFixed(2)} kg)`; drawSweep(); schedule(); });
+  for (const id of ["cg", "kp", "ki", "kd", "cap", "n"]) $(id).addEventListener("input", () => { sweepData = null; schedule(); });
+  for (const b of document.querySelectorAll("[data-batt]")) b.addEventListener("click", () => {
+    batt = b.dataset.batt; sweepData = null;
+    for (const x of document.querySelectorAll("[data-batt]")) x.setAttribute("aria-pressed", String(x === b));
+    schedule();
+  });
+  $("sweep").addEventListener("click", sweep);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => run());
+  run();
+})();
+</script>
+</body>
+</html>

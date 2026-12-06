@@ -20,6 +20,8 @@
 //   g++ -std=c++17 -O2 -I src/flight_controller_threaded -o flight_sim test/flight_sim.cpp && ./flight_sim
 //   ./flight_sim 5lb     only the 5 lb F450 section          (~45 s)
 //   ./flight_sim 920kv   the exact motors: 2212 920KV + 1045 (~20 s)
+//   ./flight_sim weight 5 [3s|4s]   one all-up weight in lb
+//   ./flight_sim weights [3s|4s]    2 - 10 lb sweep (also: tools/flight_sim.html, with a slider)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -262,8 +264,57 @@ static void sweep920() {
   }
 }
 
+// Weight: the drone (F450, 2212 920KV, 1045, firmware default gains 2.5 / 2.0 / 0.6) at a
+// given all-up weight. Drones that can't lift off are counted separately and left out of
+// the lean / snowball numbers. tools/flight_sim.html runs the same model with a slider.
+struct WeightResult { float tw, hoverPct, noLiftPct, snowballPct, leanP95, wobbleP95; };
+static WeightResult evalWeight(float lb, float thrustPerMotorKg, const fm::PIDGains &g, float cgOffsetM, int n) {
+  const fm::PIDState st = {0, 100, 250, 25, 0};
+  WeightResult w = {0, 0, 0, 0, 0, 0};
+  std::vector<float> lean, wob;
+  int noLift = 0, snow = 0;
+  float m0 = lb * 0.4536f;
+  w.tw = 4 * thrustPerMotorKg / m0;
+  w.hoverPct = w.tw > 1 ? sqrtf(1 / w.tw) * 100 : 100;
+  for (int i = 0; i < n; i++) {
+    Rng one(1000 + i);
+    float m = m0 * one.range(0.98f, 1.02f);
+    Drone d = makeF450(one, 4 * thrustPerMotorKg / m, m, m, 0.03f, 0.06f);
+    d.cgRoll *= cgOffsetM / 0.025f; d.cgPitch *= cgOffsetM / 0.025f;
+    Settings s = {"", g, st};
+    Result r = fly(d, s, 6000 + i);
+    if (r.noLiftoff) { noLift++; continue; }
+    snow += r.diverged; lean.push_back(r.leanLast10); wob.push_back(r.rateRms);
+  }
+  w.noLiftPct = 100.0f * noLift / n;
+  if (!lean.empty()) {
+    w.snowballPct = 100.0f * snow / lean.size();
+    w.leanP95 = pct(lean, 0.95f); w.wobbleP95 = pct(wob, 0.95f);
+  }
+  return w;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "920kv")) { sweep920(); return 0; }
+  // ./flight_sim weight <lb> [3s|4s]   or   ./flight_sim weights [3s|4s]  (2 - 10 lb)
+  if (argc > 1 && (!strcmp(argv[1], "weight") || !strcmp(argv[1], "weights"))) {
+    bool sweep = !strcmp(argv[1], "weights");
+    const char *batt = argc > (sweep ? 2 : 3) ? argv[sweep ? 2 : 3] : "3s";
+    float thrust = !strcmp(batt, "4s") ? 1.15f : 0.83f;
+    const fm::PIDGains g = {2.5f, 2.0f, 0.6f, 0.0f};
+    printf("F450, 2212 920KV + 1045 on %s, gains 2.5 / 2.0 / 0.6, payload offset up to 2.5 cm, 200 builds\n", !strcmp(batt, "4s") ? "4S" : "3S");
+    printf("weight      T/W   hover thr   can't lift   snowball   lean p95   wobble p95\n");
+    std::vector<float> lbs;
+    if (sweep) for (float lb = 2.0f; lb <= 10.01f; lb += 0.5f) lbs.push_back(lb);
+    else if (argc > 2) lbs.push_back((float)atof(argv[2]));
+    for (float lb : lbs) {
+      WeightResult w = evalWeight(lb, thrust, g, 0.025f, 200);
+      if (w.noLiftPct >= 100) { printf("%4.1f lb   %5.2f       -        100 %%          -          -            -\n", lb, w.tw); continue; }
+      printf("%4.1f lb   %5.2f    %4.0f %%      %5.0f %%     %5.0f %%   %6.1f d   %6.1f d/s\n", lb, w.tw, w.hoverPct, w.noLiftPct,
+             w.snowballPct, w.leanP95, w.wobbleP95);
+    }
+    return 0;
+  }
   // `./flight_sim 5lb` runs only the 5 lb F450 section (the full run takes several minutes)
   const bool only5 = argc > 1 && !strcmp(argv[1], "5lb");
   const fm::PIDGains cur = {1.6f, 1.0f, 0.35f, 0.0f}, stiff = {3.0f, 2.5f, 0.6f, 0.0f};
