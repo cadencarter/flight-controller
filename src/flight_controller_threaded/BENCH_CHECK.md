@@ -24,6 +24,17 @@ so verify all of this before flying. It takes about 5 minutes over serial (11520
    tilted more than 20°. Once armed, holding it past 75° for a quarter second must
    disarm, and the page shows why ("Disarmed: tilted past 75 deg ...").
 
-First flights: tether the drone, keep throttle low, and tune `kp` / `kd` first
-(raise `kp` until it oscillates, back off ~30 %; raise `kd` to damp). Then use `ki`
-to remove slow drift.
+First flights: tether the drone and keep it low. The default gains (kp 2.0, ki 1.6,
+kd 0.6) are the sim's starting point for this F450 / 1045 props at ~5 lb
+(`test/flight_sim.cpp`). Tune live in the web page's **Dev mode**, one value at a time:
+
+- leans and drifts slowly, or recovers lazily → raise kp (up to ~2.5; ki = 0.8 × kp)
+- rocks or overshoots after a correction → raise kd a little (keep it at ~0.6 or less
+  on 10" props: higher makes the frame shake)
+- fast shaking → lower kp, then kd
+
+Then **Level now** and **Save to flash**. If gains were saved to flash before, they still
+override these defaults: press **Restore defaults** in dev mode first.
+
+The throttle slider's 100 % is full power by default; `throttle limit N` caps it lower
+for light test rigs.

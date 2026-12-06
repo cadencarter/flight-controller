@@ -90,8 +90,15 @@ struct MotorOutputs {
 // dLpfHz: D-term gyro low-pass, 0 = off. Tune all of these live with the `pid` command.
 // These are the compiled-in DEFAULTS. Gains tuned from the web page's dev mode (or
 // `pid`) and saved with "Save to flash" / `pid save` replace them at boot.
-static const fm::PIDGains ROLL_DEFAULT  = {1.6f, 1.0f, 0.35f, 0.0f};
-static const fm::PIDGains PITCH_DEFAULT = {1.6f, 1.0f, 0.35f, 0.0f};
+//
+// Starting point for the real drone: F450 frame, 1045 props, ~5 lb with payload. From the
+// Monte Carlo sim (test/flight_sim.cpp, `./flight_sim 5lb`): 1.6 / 1.0 / 0.35 (flown in
+// the first flight test) leaves a ~34-43 deg stuck lean and snowballs in up to 19 % of
+// builds; kp 2.0-2.5, ki 0.8 kp, kd 0.6 holds level (~2 deg) on 3S and 4S. Keep kd at about
+// 0.6 or less on 10" props: from ~0.8 up they are too slow to follow and the frame shakes.
+// On 3S, or if it still leans slowly, try kp 2.5 / ki 2.0. If it shakes fast, lower kp.
+static const fm::PIDGains ROLL_DEFAULT  = {2.0f, 1.6f, 0.6f, 0.0f};
+static const fm::PIDGains PITCH_DEFAULT = {2.0f, 1.6f, 0.6f, 0.0f};
 static const fm::PIDGains YAW_DEFAULT   = {0.0f, 0.0f, 0.5f, 0.0f};
 fm::PIDGains rollGains  = ROLL_DEFAULT;
 fm::PIDGains pitchGains = PITCH_DEFAULT;
@@ -194,7 +201,9 @@ using fm::LINK_OK; using fm::LINK_HOLD; using fm::LINK_DESCEND;
 volatile float    pilotThrottle = 0.0f;   // 0..1, last value from the pilot
 volatile uint32_t pilotMs = 0;            // millis() of the last web update
 volatile uint8_t  pilotSource = PILOT_NONE;
-volatile int      throttleLimitPct = 70;  // slider 100 % = this share of the travel (safe testing)
+// 100 (was 70): a ~5 lb F450 hovers at ~71 % (4S) to ~82 % (3S) throttle, so a 70 % cap
+// could keep it from lifting off. Lower it with `throttle limit N` for light test rigs.
+volatile int      throttleLimitPct = 100; // slider 100 % = this share of the travel
 volatile uint8_t  linkState = LINK_OK;    // written by the flight task, shown on the page
 volatile float    appliedPilot = 0.0f;    // 0..1 the flight task is actually using
 
