@@ -325,7 +325,39 @@ static void linkFailsafeTest() {
   printf("web throttle link failsafe: hold 1 s, descend 5 %%/s, disarm at %.2f s after a drop at 90 %%\n", disarmAt);
 }
 
+// Flight test: a steady imbalance (CG offset, one ESC stronger) made the drone lean one
+// way and never correct. Same plant as Sim, roll only, starting level, 20 s.
+static float imbalanceLean(float needCounts, const fm::PIDGains &g, fm::PIDState s) {
+  const float R2D = 57.2957795f, dt = 0.005f, kT = 1.47f / (1475 - 1138), l = 0.08f, I = 0.004f, tau = 0.03f;
+  float ang = 0, rate = 0, thrust[4] = {1.47f, 1.47f, 1.47f, 1.47f};
+  std::deque<float> dl;
+  for (int k = 0; k < 4000; k++) {
+    dl.push_back(ang * R2D); dl.push_back(rate * R2D);
+    if (dl.size() > 4) { dl.pop_front(); dl.pop_front(); }        // 10 ms sensor latency
+    float out = fm::pidUpdate(-dl[0], dl[1], dt, true, g, s);
+    fm::Mix m = fm::mixQuadX(1475, out, 0, 0, true, 1178, 2512);
+    for (int i = 0; i < 4; i++) thrust[i] += ((m.m[i] - 1138) * kT - thrust[i]) * (dt / tau);
+    float torque = ((thrust[0] + thrust[2]) - (thrust[1] + thrust[3])) * l;
+    rate += (torque - needCounts * 4 * kT * l) / I * dt; ang += rate * dt;
+    if (fabsf(ang * R2D) > 90) return 90;
+  }
+  return ang * R2D;
+}
+static void steadyImbalance() {
+  const fm::PIDGains g = {1.6f, 1.0f, 0.35f, 0.0f};
+  const fm::PIDState now = {0, 100, 250, 25, 0}, old = {0, 60, 250, 10, 30};   // firmware defaults: new / before
+  printf("steady imbalance (counts needed -> lean after 20 s): ");
+  for (float need : {10.0f, 25.0f, 40.0f}) {
+    float a = imbalanceLean(need, g, now), b = imbalanceLean(need, g, old);
+    printf("%.0f: %.1f deg (old zone %.1f)  ", need, a, b);
+    CHECK(fabsf(a) < 1.0f, "imbalance of %.0f counts left a %.1f deg lean", need, a);
+  }
+  CHECK(fabsf(imbalanceLean(25, g, old)) > 5.0f, "old 10 deg zone no longer reproduces the stuck lean");
+  printf("\n");
+}
+
 int main() {
+  steadyImbalance();
   linkFailsafeTest();
   unitTests();
   preloadedTakeoff();
