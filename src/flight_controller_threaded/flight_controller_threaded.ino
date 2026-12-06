@@ -112,9 +112,19 @@ static portMUX_TYPE gainsMux = portMUX_INITIALIZER_UNLOCKED;
 // IMPORTANT: yaw gets a much smaller output ceiling than roll/pitch.
 // Yaw is a rotational nudge; roll/pitch are what actually keep you level
 // and need the majority of the available PWM headroom.
+//
+// I zone 25 deg, no relax, I limit 100 counts (was 10 deg / 30 deg/s / 60 counts).
+// Flight test: the drone leaned one way, kept going, and never corrected. A real steady
+// imbalance (CG offset, one ESC stronger, a bent prop) tips it past 10 deg before the I
+// term has built up; with the old 10 deg zone the I term then stopped growing and P
+// alone couldn't hold it, so it settled into a permanent lean and accelerated that way.
+// Sim (test/flight_math_test.cpp, imbalance needing 25 counts): old -> stuck at ~19 deg,
+// new -> back to level in ~3 s. The relax rule was only there for windup while the
+// frame was handled on the ground; since the throttle rework the I term doesn't
+// integrate at idle (I_MIN_PWM), so it is off.
 //                       integral, |I| limit, |out| limit (PWM counts), I zone (deg), I relax (deg/s)
-fm::PIDState rollState  = {0, 60, 250, 10, 30};
-fm::PIDState pitchState = {0, 60, 250, 10, 30};
+fm::PIDState rollState  = {0, 100, 250, 25, 0};
+fm::PIDState pitchState = {0, 100, 250, 25, 0};
 fm::PIDState yawState   = {0, 50, 120, 0, 0};
 
 // ---------------- Orientation state (body frame, written by flight task only) ----------------
