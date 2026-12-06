@@ -18,6 +18,8 @@
 //
 // Build and run from the repo root:
 //   g++ -std=c++17 -O2 -I src/flight_controller_threaded -o flight_sim test/flight_sim.cpp && ./flight_sim
+//   ./flight_sim 5lb     only the 5 lb F450 section          (~45 s)
+//   ./flight_sim 920kv   the exact motors: 2212 920KV + 1045 (~20 s)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -231,7 +233,37 @@ static void table(const Profile &p, const std::vector<Drone> &ds, const Settings
   }
 }
 
+// The exact power system: 2212 920KV motors, 30 A ESCs, 1045 props. Typical figures:
+// ~0.83 kg max thrust per motor on 3S, ~1.15 kg on 4S. `./flight_sim 920kv`.
+static void sweep920() {
+  const fm::PIDState newSt = {0, 100, 250, 25, 0};
+  struct Case { const char *name; float thrustPerMotorKg, mLo, mHi; };
+  Case cases[] = {{"5 lb, 3S", 0.83f, 2.15f, 2.4f}, {"5 lb, 4S", 1.15f, 2.15f, 2.4f}, {"6 lb, 3S", 0.83f, 2.6f, 2.85f}};
+  const float kps[] = {1.8f, 2.0f, 2.2f, 2.5f, 2.8f}, kds[] = {0.45f, 0.5f, 0.6f, 0.7f};
+  for (auto &c : cases) {
+    std::vector<Drone> f; Rng fr(920);
+    for (int i = 0; i < 300; i++) {
+      float m = fr.range(c.mLo, c.mHi);
+      Rng one(1000 + i);
+      f.push_back(makeF450(one, 4 * c.thrustPerMotorKg / m, m, m, 0.03f, 0.06f));
+    }
+    printf("2212 920KV + 1045, %s (T/W ~%.2f): snowball %% / lean p95 deg / wobble p95 deg/s, ki = 0.8 kp, motor lag 30-60 ms\n        ",
+           c.name, 4 * c.thrustPerMotorKg / ((c.mLo + c.mHi) / 2));
+    for (float kd : kds) printf("    kd %-4.2f        ", kd);
+    printf("\n");
+    for (float kp : kps) {
+      printf("kp %-4.1f ", kp);
+      for (float kd : kds) {
+        Settings s = {"", {kp, 0.8f * kp, kd, 0.0f}, newSt}; Summary r = run(f, s, 6000);
+        printf("  %3d%% %4.1f %5.1f  ", r.div * 100 / (int)f.size(), r.leanP95, r.rateRmsP95);
+      }
+      printf("\n");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "920kv")) { sweep920(); return 0; }
   // `./flight_sim 5lb` runs only the 5 lb F450 section (the full run takes several minutes)
   const bool only5 = argc > 1 && !strcmp(argv[1], "5lb");
   const fm::PIDGains cur = {1.6f, 1.0f, 0.35f, 0.0f}, stiff = {3.0f, 2.5f, 0.6f, 0.0f};

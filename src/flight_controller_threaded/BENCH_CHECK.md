@@ -24,11 +24,12 @@ so verify all of this before flying. It takes about 5 minutes over serial (11520
    tilted more than 20°. Once armed, holding it past 75° for a quarter second must
    disarm, and the page shows why ("Disarmed: tilted past 75 deg ...").
 
-First flights: tether the drone and keep it low. The default gains (kp 2.0, ki 1.6,
-kd 0.6) are the sim's starting point for this F450 / 1045 props at ~5 lb
-(`test/flight_sim.cpp`). Tune live in the web page's **Dev mode**, one value at a time:
+First flights: tether the drone and keep it low. The default gains (kp 2.5, ki 2.0,
+kd 0.6) are the sim's starting point for this F450 with 2212 920KV motors and 1045 props
+at ~5 lb (`test/flight_sim.cpp`, `./flight_sim 920kv`). On 3S keep the all-up weight at
+~5 lb or less. Tune live in the web page's **Dev mode**, one value at a time:
 
-- leans and drifts slowly, or recovers lazily → raise kp (up to ~2.5; ki = 0.8 × kp)
+- leans and drifts slowly, or recovers lazily → raise kp (up to ~2.8; ki = 0.8 × kp)
 - rocks or overshoots after a correction → raise kd a little (keep it at ~0.6 or less
   on 10" props: higher makes the frame shake)
 - fast shaking → lower kp, then kd
